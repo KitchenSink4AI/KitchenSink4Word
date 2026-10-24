@@ -114,7 +114,7 @@ def test_redact_all_location_classes_and_verify(tmp_path):
     assert res["scrubbed_location_classes"]
     assert isinstance(res["not_examined"], list)
 
-    # Standalone verifier: redacted file clean, untouched copy not clean.
+    # Standalone check: redacted file clean, untouched copy not clean.
     assert rx.verify_redaction(DocxPackage(path), [{"find": SECRET}])[
         "clean"
     ] is True

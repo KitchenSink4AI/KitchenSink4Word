@@ -10,9 +10,18 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from ..core import deadline as _deadline
+from ..core import doctype as _doctype
 from ..core.errors import DocumentNotFound, WordMcpError
 from . import callargs as _args
-from .bridge import _WD_DO_NOT_SAVE, _bounded_op, _word
+from .bridge import (
+    COM_DEFAULT_TIMEOUT_S,
+    _WD_DO_NOT_SAVE,
+    _bounded_op,
+    _hand_to_word,
+    _refuse_crash_recorded,
+    _word,
+)
 
 _WD_FORMAT_DOCX_DEFAULT = 16  # wdFormatDocumentDefault (.docx)
 _WD_STAT_WORDS = 0  # wdStatisticWords
@@ -22,7 +31,7 @@ _WD_STAT_PAGES = 2  # wdStatisticPages
 _SCANNED_PDF_WORD_FLOOR = 5
 
 
-@_bounded_op("com_import_pdf", default=300.0)
+@_bounded_op("com_import_pdf", default=COM_DEFAULT_TIMEOUT_S)
 def import_pdf(pdf_path: str, output_path: str | None = None) -> dict:
     """Convert a PDF to .docx via Word's built-in PDF reflow.
 
@@ -45,8 +54,12 @@ def import_pdf(pdf_path: str, output_path: str | None = None) -> dict:
     pdf_path = check_path(pdf_path, "PDF import source")
     if output_path:
         output_path = check_path(output_path, "PDF import output")
+        from ..core.safesave import refuse_protected_output
+        refuse_protected_output(output_path, pdf_path, purpose="write the converted document")
     src = Path(pdf_path)
-    if not src.exists():
+    from ..core.safesave import exists_after_swap
+
+    if not exists_after_swap(src):  # an export may be replacing it this instant
         raise DocumentNotFound(f"no file at {pdf_path}")
     if src.suffix.lower() != ".pdf":
         raise WordMcpError(
@@ -61,6 +74,24 @@ def import_pdf(pdf_path: str, output_path: str | None = None) -> dict:
                 f"{src.name} is not a PDF (missing %PDF- header); rename "
                 "tricks do not survive the magic-byte check"
             )
+        # an encrypted PDF names its /Encrypt dictionary in the trailer
+        # (or the cross-reference stream at the end); Word would ask for the
+        # password in a dialog. Refused before Word starts.
+        fh.seek(0, 2)
+        size = fh.tell()
+        fh.seek(max(0, size - 65536))
+        tail = fh.read()
+    if b"/Encrypt" in tail:
+        from ..core.errors import DocumentProtected
+
+        raise DocumentProtected(
+            f"{src.name} is a password-protected PDF. Word would ask for the "
+            "password, which this server's hidden Word cannot answer. Save an "
+            "unprotected copy of the PDF and import that."
+        )
+    # a PDF whose import a Word did not survive carries Word's
+    # crash record, and Word would stop to ask before opening it again.
+    _refuse_crash_recorded(src)
     out = Path(output_path) if output_path else src.with_suffix(".docx")
     if out.exists():
         raise WordMcpError(
@@ -75,18 +106,23 @@ def import_pdf(pdf_path: str, output_path: str | None = None) -> dict:
 
     try:
         with _word() as app:
+            _hand_to_word(src)  # a Word ended mid-open leaves a record
             doc = _args.call(
                 app.Documents.Open, "Documents.Open",
                 FileName=str(src.resolve()),
                 ConfirmConversions=False,
                 ReadOnly=True,
                 AddToRecentFiles=False,
+                # a password-protected PDF makes Word raise, not ask.
+                PasswordDocument="ks4w-not-a-password-7f3c",
             )
             try:
+                _deadline.commit_or_raise("the PDF import")  # before Word saves
+                _hand_to_word(out)  # the document takes this name
                 _args.call(
                     doc.SaveAs2, "Document.SaveAs2",
                     FileName=str(out.resolve()),
-                    FileFormat=_WD_FORMAT_DOCX_DEFAULT,
+                    FileFormat=_doctype.save_format(out, _WD_FORMAT_DOCX_DEFAULT),
                 )
                 words = int(doc.ComputeStatistics(_WD_STAT_WORDS))
                 pages = int(doc.ComputeStatistics(_WD_STAT_PAGES))
@@ -109,6 +145,7 @@ def import_pdf(pdf_path: str, output_path: str | None = None) -> dict:
 
     pkg = DocxPackage(out)
     pkg.save(do_backup=False)
+    save_warning = " ".join(getattr(pkg, "last_identity_warnings", None) or [])
     from ..ops.read import body_items
 
     paragraphs = sum(
@@ -127,6 +164,8 @@ def import_pdf(pdf_path: str, output_path: str | None = None) -> dict:
             "reflow imperfectly and need review"
         ),
     }
+    if save_warning:
+        result["save_warning"] = save_warning
     if words <= _SCANNED_PDF_WORD_FLOOR:
         result["warning"] = (
             f"result contains little or no text (word count {words}); the "

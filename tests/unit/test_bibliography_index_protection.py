@@ -1,7 +1,6 @@
 """Bibliography system, index, watermark, protection."""
 
 import shutil
-from pathlib import Path
 
 import pytest
 from docx import Document
@@ -15,8 +14,9 @@ from word_mcp.ops import (
     protection as pr,
     read,
 )
+from make_corpus import corpus_dir
 
-CORPUS = Path(__file__).resolve().parents[1] / "corpus"
+CORPUS = corpus_dir()  # this session's synthetic corpus (tests/make_corpus.py)
 
 
 @pytest.fixture
@@ -46,7 +46,7 @@ def test_add_source_creates_store_infrastructure(doc):
     pkg = DocxPackage(doc)
     bib.add_source(
         pkg,
-        tag="Hur99",
+        tag="Har99",
         source_type="JournalArticle",
         title="Planning and Accountability in Organizations",
         year="1999",
@@ -76,7 +76,7 @@ def test_add_source_creates_store_infrastructure(doc):
 
     sources = bib.list_sources(pkg2)
     assert len(sources) == 1
-    assert sources[0]["tag"] == "Hur99"
+    assert sources[0]["tag"] == "Har99"
     assert sources[0]["authors"] == ["Harper"]
     Document(str(doc))
 
@@ -97,11 +97,11 @@ def test_duplicate_tag_refused(doc):
 def test_corporate_author_and_bad_type(doc):
     pkg = DocxPackage(doc)
     bib.add_source(
-        pkg, tag="DoD26", source_type="Report", title="Posture Statement",
-        year="2026", authors=[{"corporate": "U.S. Department of Defense"}],
-        institution="DoD",
+        pkg, tag="Orp26", source_type="Report", title="Annual Operations Statement",
+        year="2026", authors=[{"corporate": "Office of Regional Planning"}],
+        institution="ORP",
     )
-    assert bib.list_sources(pkg)[0]["authors"] == ["U.S. Department of Defense"]
+    assert bib.list_sources(pkg)[0]["authors"] == ["Office of Regional Planning"]
     with pytest.raises(WordMcpError, match="source_type"):
         bib.add_source(pkg, tag="Z9", source_type="Podcast", title="x")
 
@@ -109,13 +109,13 @@ def test_corporate_author_and_bad_type(doc):
 def test_citation_and_bibliography_fields(doc):
     pkg = DocxPackage(doc)
     bib.add_source(
-        pkg, tag="Hur99", source_type="JournalArticle",
+        pkg, tag="Har99", source_type="JournalArticle",
         title="Planning and Accountability", year="1999",
         authors=[{"last": "Harper", "first": "Lena"}],
         journal_name="Applied Planning Review",
     )
     r = bib.insert_citation(
-        pkg, tag="Hur99", anchor_text="shapes compliance", pages="381"
+        pkg, tag="Har99", anchor_text="shapes compliance", pages="381"
     )
     assert r["placeholder"] == "(Harper, 1999)"
     bib.insert_bibliography(pkg, update_on_open=False)
@@ -123,7 +123,7 @@ def test_citation_and_bibliography_fields(doc):
 
     pkg2 = DocxPackage(doc)
     xml = pkg2.raw_part("word/document.xml").decode()
-    assert "CITATION Hur99" in xml
+    assert "CITATION Har99" in xml
     assert "\\p 381" in xml
     assert "<w:citation/>" in xml  # sdt marker
     assert "BIBLIOGRAPHY" in xml
@@ -137,7 +137,7 @@ def test_citation_and_bibliography_fields(doc):
 
 def test_citation_unknown_tag_refused(doc):
     pkg = DocxPackage(doc)
-    with pytest.raises(TargetNotFound, match="add_source"):
+    with pytest.raises(TargetNotFound, match="manage_source"):
         bib.insert_citation(pkg, tag="Nope", anchor_text="Legitimacy")
 
 
@@ -290,7 +290,7 @@ def test_protection_tracked_changes_mode(tables_doc):
     pr.set_document_protection(pkg, edit="trackedChanges")
     pkg.save(do_backup=False)
     state = pr.get_protection(DocxPackage(tables_doc))
-    assert state["protected"] and state["edit"] == "trackedChanges"
+    assert state["protected"] and state["edit"] == "tracked_changes"
     assert state["password_protected"] is False
     settings = DocxPackage(tables_doc).raw_part("word/settings.xml").decode()
     assert 'w:edit="trackedChanges"' in settings

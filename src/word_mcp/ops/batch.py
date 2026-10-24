@@ -10,8 +10,8 @@ apply_edits contract:
    index. The server's _edit wrapper gives the batch one lock, one backup
    rotation, and one validated save; an apply-time failure raises before
    the save, so the on-disk file is untouched either way.
-2. Targets are held as ELEMENTS between validation and apply (an lxml
-   rule: keep the proxy lists alive, compare with `is`, never key
+2. Targets are held as ELEMENTS between validation and apply (the
+   lxml lesson: keep the proxy lists alive, compare with `is`, never key
    by id() over a discarded list), so earlier edits shifting indices never
    mis-target later ones. An op whose target a PRIOR op deleted fails at
    apply time (whole batch abandoned, nothing saved): resolution
@@ -179,6 +179,14 @@ def batch_apply(
                 continue
             try:
                 entry["saved"] = str(pkg.save(do_backup=backup))
+                if pkg.last_conform:  # now opens as its name says
+                    entry.update(pkg.last_conform)
+                # As a single edit says them (server._edit): a backup that
+                # could not move, and what a by-hand replace could not keep.
+                if pkg.last_backup_warning:
+                    entry["backup_warning"] = pkg.last_backup_warning
+                if getattr(pkg, "last_identity_warnings", None):
+                    entry["save_warning"] = " ".join(pkg.last_identity_warnings)
                 entry["ok"] = True
                 saved.append(file_path)
             except Exception as exc:
@@ -205,7 +213,7 @@ def batch_apply(
 
 
 # ======================================================================
-# apply_edits: the v2 anchor-addressed batch layer (Section 9.2)
+# apply_edits: the v2 anchor-addressed batch layer
 # ======================================================================
 
 # op -> (accepted param keys beyond "op", required keys)
@@ -244,7 +252,7 @@ _MD_UNSUPPORTED: tuple[tuple[str, str, str], ...] = (
 def parse_markdown(markdown: str) -> list[dict]:
     """Markdown -> ordered block segments for the insert op.
 
-    Supported (Section 9.2 point 3): #-######### headings (styles Heading
+    Supported: #-######### headings (styles Heading
     1-9), plain paragraphs (one non-blank line = one paragraph, matching
     the view's one-line-per-block projection), -/*/+ bullet and N. numbered
     lists (2-space indent per nesting level), and pipe tables (first row
@@ -363,14 +371,13 @@ def _resolve_para_anchor(pkg: DocxPackage, edit: dict, op: str) -> dict:
 
 
 def _style_exists(pkg: DocxPackage, style: str) -> bool:
-    from .read import list_styles
-
-    styles = list_styles(pkg)
-    if style in {s["id"] for s in styles}:
+    """The batch's validation pass uses the one resolver, without
+    creating a Heading style before anything runs."""
+    try:
+        _tx.resolve_style(pkg, style, create_heading=False)
         return True
-    if style in {s["name"] for s in styles if s["name"]}:
-        return True
-    return bool(_re.fullmatch(r"[Hh]eading\s?([1-9])", style))
+    except TargetNotFound:
+        return bool(_re.fullmatch(r"[Hh]eading\s?([1-9])", style.strip()))
 
 
 def _validate_one(pkg: DocxPackage, edit: dict) -> dict:
@@ -388,9 +395,9 @@ def _validate_one(pkg: DocxPackage, edit: dict) -> dict:
             f"op {op!r} is not an apply_edits op; supported: "
             f"{sorted(APPLY_OPS)}"
         )
-        from ..packs import pack_of
+        from ..surface.groups import OP_GROUP
 
-        if isinstance(op, str) and pack_of(op) is not None:
+        if isinstance(op, str) and op in OP_GROUP:
             exc.hint_tools = [op]
         raise exc
     allowed, required = APPLY_OPS[op]
@@ -599,6 +606,7 @@ def _validate_one(pkg: DocxPackage, edit: dict) -> dict:
             raise TargetNotFound(
                 f"style {style!r} not defined in this document; available "
                 f"paragraph styles: {avail[:30]}"
+                + (f" and {len(avail) - 30} more (get_styles lists every one)" if len(avail) > 30 else "")
             )
     elif op == "format":
         fmt = edit["formatting"]
@@ -830,7 +838,8 @@ _TRACKED_WARNING = (
 
 def _apply_move(pkg: DocxPackage, plan: dict, op_index: int) -> dict:
     """Relocate paragraph elements VERBATIM: lxml re-parents the w:p, so
-    runs, run formatting, hanging indents and bookmarks travel untouched."""
+    runs, run formatting, hanging indents and bookmarks travel untouched
+    (delete-and-reinsert loses all of that)."""
     els = plan["els"]
     for el in els:
         _current_index(pkg, el, "paragraph", op_index)  # still in the body?
@@ -931,9 +940,11 @@ def _apply_one(pkg: DocxPackage, edit: dict, plan: dict, i: int) -> dict:
         if edit.get("find") is None:
             # whole paragraph, paragraph mark included
             return _tx.format_paragraphs(pkg, [idx], edit["formatting"])
+        # one rule with replace: inside the anchored paragraph, find
+        # without occurrence means every match.
         return _tx.format_text(
             pkg, paragraph_index=idx, find=edit["find"],
-            occurrence=edit.get("occurrence") or 1,
+            occurrence=edit.get("occurrence") or "all",
             formatting=edit["formatting"],
         )
     if op == "set_paragraph_format":
@@ -1025,7 +1036,7 @@ def apply_edits(pkg: DocxPackage, edits, atomic: bool = True) -> dict:
                 for j, rec in enumerate(amap["tables"])}
         for key, els in inserted_by_op.items():
             # els keeps the inserted proxies alive, so id() lookups against
-            # the live map above stay valid (an lxml rule)
+            # the live map above stay valid (the lxml lesson)
             anchors = [by_p[id(el)] for el in els
                        if el.tag == qn("w:p") and id(el) in by_p]
             t_anchors = [by_t[id(el)] for el in els

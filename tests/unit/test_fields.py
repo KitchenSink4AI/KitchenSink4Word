@@ -1,7 +1,6 @@
 """Bookmarks, cross-references, captions, hyperlinks."""
 
 import shutil
-from pathlib import Path
 
 import pytest
 from docx import Document
@@ -9,8 +8,9 @@ from docx import Document
 from word_mcp.core.errors import TargetNotFound, WordMcpError
 from word_mcp.core.package import DocxPackage, qn
 from word_mcp.ops import fields, read
+from make_corpus import corpus_dir
 
-CORPUS = Path(__file__).resolve().parents[1] / "corpus"
+CORPUS = corpus_dir()  # this session's synthetic corpus (tests/make_corpus.py)
 
 
 @pytest.fixture

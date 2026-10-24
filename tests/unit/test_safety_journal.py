@@ -437,7 +437,7 @@ def test_anonymize_masks_citations_and_references(tmp_path):
     assert "Some argue the opposite (Author, 1999, p. 4)." in body
     assert "Joint work extends this (Author, 2005)." in body
     assert "Author (2005) argue the point." in body
-    # Reference entries: the author entry masked, the third party untouched.
+    # Reference entries: the author's masked, the third party untouched.
     assert "Author (1999). [Details removed for peer review.]" in body
     assert "Author (2005). [Details removed for peer review.]" in body
     assert ("Lindgren, M. A. (2009). Structure in organizational design."

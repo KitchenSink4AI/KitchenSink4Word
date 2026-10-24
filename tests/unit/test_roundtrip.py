@@ -2,18 +2,18 @@
 
 'Intact' means: every part the code did not touch is byte-identical, and the
 output still opens in python-docx. The Word repair-prompt check runs separately
-in tests/word_validator.py (COM, slow).
+in tests/word_validator.py (COM, slow, run on demand).
 """
 
 import zipfile
-from pathlib import Path
 
 import pytest
 from docx import Document
 
 from word_mcp.core.package import DocxPackage
+from make_corpus import corpus_dir
 
-CORPUS = Path(__file__).resolve().parents[1] / "corpus"
+CORPUS = corpus_dir()  # this session's synthetic corpus (tests/make_corpus.py)
 CORPUS_DOCS = sorted(CORPUS.glob("*.docx"))
 
 

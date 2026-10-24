@@ -1,9 +1,12 @@
 """Publication-style conversion bundle: parse / convert / manuscript format.
 
-Fixtures are synthetic manuscripts built with the server's own
+Server-surface calls use the v2
+grammar (manage_source, manage_note, insert_citation with a location
+object); ops-level calls, fixtures, and assertions unchanged from the v1
+suite. Fixtures are synthetic manuscripts built with the server's own
 tools: a 10-entry APA reference list with 2 deliberately malformed entries
 and a body mixing parenthetical, multi-work, and narrative citations. Gate
-cases: APA -> Chicago author-date, APA -> IEEE
+cases per the v1.5 spec: APA -> Chicago author-date, APA -> IEEE
 (first-appearance numbering, narrative names kept), APA -> Chicago notes
 (REAL footnotes, long-then-short), IEEE -> APA round trip, dry_run
 byte-identity, malformed entries untouched + flagged, native-field

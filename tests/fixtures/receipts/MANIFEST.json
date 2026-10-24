@@ -1,0 +1,42 @@
+{
+  "note": "Signed with the PRE-SPLIT canonicalization at commit fcf58ba. A receipt that verified before must verify identically after.",
+  "seed_hex": "6b73342d776f72642d73706c69742d726563656970742d666978747572652121",
+  "public_key_b64": "eLmy1QYUcyano7i9gru+jkKxDAIoyBbef+YWtmfuaUQ=",
+  "key_id": "fixture-key",
+  "build": {
+    "edition": "business",
+    "package": "kitchensink4word-business",
+    "version": "2.1.3+business",
+    "release_date": "2026-09-10",
+    "public_keys": {
+      "fixture-key": "eLmy1QYUcyano7i9gru+jkKxDAIoyBbef+YWtmfuaUQ="
+    }
+  },
+  "expected": {
+    "covered": {
+      "status": "verified",
+      "perpetual": true,
+      "updates_through": "2027-01-15",
+      "build_covered": true,
+      "licensed_to": "Fixture Holdings Ltd"
+    },
+    "updates_not_covered": {
+      "status": "updates_not_covered",
+      "perpetual": true,
+      "updates_through": "2025-01-15",
+      "build_covered": false,
+      "licensed_to": "Fixture Holdings Ltd"
+    },
+    "unicode_licensee": {
+      "status": "verified",
+      "perpetual": true,
+      "updates_through": "2027-01-15",
+      "build_covered": true,
+      "licensed_to": "\u00c9ditions Fixture S.A."
+    },
+    "wrong_product": {
+      "error": "ValueError",
+      "message": "Wrong receipt schema or product"
+    }
+  }
+}

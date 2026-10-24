@@ -1,0 +1,40 @@
+[project]
+name = "kitchensink4word"
+version = "3.0.0"
+description = "Edit Word (.docx) files with your AI assistant: 231 actions, a backup before every change, tracked changes, citations, templates and live editing in Word on Windows. Local MCP server for Claude Code, Codex CLI and other MCP clients."
+readme = "README.md"
+license = "AGPL-3.0-only"
+license-files = ["LICENSE", "NOTICE.md"]
+authors = [{ name = "KitchenSink4AI", email = "support@kitchensink4.ai" }]
+keywords = ["mcp", "word", "docx", "ooxml", "claude", "model-context-protocol"]
+requires-python = ">=3.12"
+dependencies = [
+    "fastmcp>=3.4,<4",
+    "latex2mathml>=3.81",
+    "mathml2omml>=0.0.2",
+    "python-docx",
+    "lxml",
+    "regex",
+    "packaging",
+    "pywin32; sys_platform == 'win32'",
+    "kitchensink4-license-community",
+]
+
+[project.urls]
+Homepage = "https://kitchensink4.ai"
+Documentation = "https://github.com/KitchenSink4AI/KitchenSink4Word#readme"
+Repository = "https://github.com/KitchenSink4AI/KitchenSink4Word"
+Issues = "https://github.com/KitchenSink4AI/KitchenSink4Word/issues"
+
+# The public command names are unchanged. They are facades now: each one
+# injects the Community policy and then starts the shared core.
+[project.scripts]
+word-mcp = "ks4word_community_launch:main"
+kitchensink4word = "ks4word_community_launch:main"
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]

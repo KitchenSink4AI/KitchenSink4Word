@@ -1,4 +1,4 @@
-"""The document-view/batch-edit layer.
+"""The v2 document-view/batch-edit layer.
 
 Covers: view projection shapes at every detail level, anchor stability
 across unrelated edits, the stamp_anchors opt-in (and that plain reads
@@ -164,11 +164,11 @@ def test_view_include_tables_off_and_wide_stub(tmp_path):
 def test_view_detail_full_revision_markers(tmp_path):
     path = _build(tmp_path / "full.docx")
     srv.search_and_replace(
-        str(path), [{"find": "roadmap framework", "replace": "coalition"}],
+        str(path), [{"find": "roadmap framework", "replace": "keystone"}],
         track=True, live="off",
     )
     out = vw.get_document_view(DocxPackage(path), detail="full")
-    assert "{++coalition++}" in out["view"]
+    assert "{++keystone++}" in out["view"]
     assert "{--roadmap framework--}" in out["view"]
     assert "Markers:" in out["view"]
     # default detail stays clean of markers
@@ -246,7 +246,7 @@ def test_apply_edits_all_eight_ops(stamped_doc):
         {"op": "insert", "location": {"anchor": a["Methods"]},
          "markdown": md},
         {"op": "replace", "anchor": a["The roadmap framework matters."],
-         "find": "roadmap", "text": "coalition"},
+         "find": "roadmap", "text": "keystone"},
         {"op": "set_text", "anchor": a["Second paragraph with roadmap terms."],
          "text": "Entirely new second paragraph."},
         {"op": "set_style", "anchor": a["Style me as a heading."],
@@ -270,7 +270,7 @@ def test_apply_edits_all_eight_ops(stamped_doc):
     assert "saved" in out
 
     texts = [p["text"] for p in srv.get_text(str(stamped_doc), live="off")]
-    assert "The coalition framework matters." in texts
+    assert "The keystone framework matters." in texts
     assert "Entirely new second paragraph." in texts
     assert "Closing paragraph." not in texts
     assert "Data Sources" in texts
@@ -478,7 +478,7 @@ def test_anchor_selector_stale_and_table_refusals(stamped_doc):
 
 
 def test_anchor_rides_positional_tools(stamped_doc):
-    """Section 9.4 binding 1: anchors work in every positional tool."""
+    """Anchors work in every positional tool."""
     v = srv.get_document_view(str(stamped_doc))
     a = _anchors_by_text(v["view"])
     srv.set_paragraph_text(
@@ -567,7 +567,7 @@ def test_apply_edits_live_one_undo_group(tmp_path_factory):
             [
                 {"op": "replace",
                  "anchor": a["The roadmap framework matters."],
-                 "find": "roadmap", "text": "coalition"},
+                 "find": "roadmap", "text": "keystone"},
                 {"op": "set_text", "anchor": a["Closing paragraph."],
                  "text": "Closing paragraph, live-edited."},
                 {"op": "insert", "location": {"anchor": a["Methods"]},
@@ -579,7 +579,7 @@ def test_apply_edits_live_one_undo_group(tmp_path_factory):
         assert result["undo_grouped"] is True  # ONE Ctrl+Z step
         live_read = srv.get_text(str(path))
         texts = [p["text"] for p in live_read]
-        assert "The coalition framework matters." in texts
+        assert "The keystone framework matters." in texts
         assert "Closing paragraph, live-edited." in texts
         assert "Live-inserted paragraph." in texts
     finally:

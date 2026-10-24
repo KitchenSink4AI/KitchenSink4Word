@@ -393,10 +393,15 @@ def _body_paragraphs(pkg: DocxPackage) -> tuple[list[str], list[str], dict[int, 
     texts: list[str] = []
     norms: list[str] = []
     sections: dict[int, str] = {}
+    from .objrender import _Rels, render_paragraph
+
+    rels = _Rels(pkg)
     for kind, idx, el, path in _walk_body_with_sections(pkg):
         if kind != "paragraph":
             continue
-        text = _read.paragraph_text(el)
+        # objects read as [image: ...], [chart: bar],
+        # [equation: ...], so an object-only paragraph is not an empty one.
+        text = render_paragraph(el, pkg, rels=rels)
         texts.append(text)
         norms.append(" ".join(text.split()))
         sections[idx] = _section_key(path)
@@ -411,10 +416,43 @@ def _tables(pkg: DocxPackage) -> list[dict]:
     ]
 
 
+#: Two paragraphs this similar (difflib ratio) are one paragraph edited.
+_PAIR_RATIO = 0.5
+
+
+def _similar_pairs(old_norms, new_norms, i1, i2, j1, j2) -> list[tuple[int, int]]:
+    """Order-preserving pairs (old, new) inside one replace block, each new
+    paragraph matched to the most similar old one still available after the
+    previous pair, when they are at least _PAIR_RATIO alike."""
+    pairs: list[tuple[int, int]] = []
+    next_old = i1
+    for ni in range(j1, j2):
+        best, best_ratio = None, _PAIR_RATIO
+        for oi in range(next_old, i2):
+            a, b = old_norms[oi], new_norms[ni]
+            if not a and not b:
+                ratio = 1.0
+            elif not a or not b:
+                continue
+            else:
+                ratio = difflib.SequenceMatcher(None, a, b, autojunk=False).ratio()
+            if ratio >= best_ratio:
+                best, best_ratio = oi, ratio
+        if best is not None:
+            pairs.append((best, ni))
+            next_old = best + 1
+    return pairs
+
+
 def _intra_changes(old_text: str, new_text: str, snippet: int = 200) -> list[dict]:
-    sm = difflib.SequenceMatcher(None, old_text, new_text, autojunk=False)
+    """The changes inside a modified paragraph, in whole words: the
+    tokenizer a tracked replace uses, so "predicts" -> "forecasts" is one
+    change (never "p" -> "fo", "di", "as"), and changed words separated
+    only by a space read as one phrase."""
+    from . import _worddiff
+
     out = []
-    for op, i1, i2, j1, j2 in sm.get_opcodes():
+    for op, i1, i2, j1, j2 in _worddiff.word_opcodes(old_text, new_text):
         if op == "equal":
             continue
         out.append(
@@ -497,7 +535,7 @@ def structured_diff(
     """Agent-readable structural diff between two saved drafts, computed
     without Word. Body paragraphs are aligned with difflib.SequenceMatcher
     over whitespace-normalized paragraph texts, then modified pairs get
-    intra-paragraph opcodes. Reports: unchanged/modified/inserted/deleted
+    their changes in whole words (_worddiff.word_opcodes). Reports: unchanged/modified/inserted/deleted
     paragraphs (with indices in both documents), MOVED paragraphs (identical
     text of 15+ characters at a different position), a per-section change
     summary keyed by heading path, table changes (positional table-to-table
@@ -523,7 +561,8 @@ def structured_diff(
     # Pools of texts sitting in changed regions, both sides — used to spot
     # SWAPPED blocks: SequenceMatcher reports them as one big "replace",
     # whose positional pairing produced junk modified pairs while the move
-    # pass (which only saw insert/delete leftovers) found nothing. A replace-pair member whose exact text exists
+    # pass (which only saw insert/delete leftovers) found nothing.
+    # A replace-pair member whose exact text exists
     # elsewhere in the other side's changed regions is deferred to the move
     # pass instead of being force-paired.
     from collections import Counter
@@ -546,10 +585,18 @@ def structured_diff(
         if op == "equal":
             unchanged += i2 - i1
         elif op == "replace":
-            pairs = min(i2 - i1, j2 - j1)
-            for k in range(pairs):
-                oi, ni = i1 + k, j1 + k
+            # pair by text similarity, not position, so an
+            # inserted object paragraph is an insertion and the body text
+            # beside it stays one paragraph (was: "modified" to "" plus the
+            # same text "inserted").
+            matched = _similar_pairs(old_norms, new_norms, i1, i2, j1, j2)
+            paired_old = {oi for oi, _ in matched}
+            paired_new = {ni for _, ni in matched}
+            for oi, ni in matched:
                 o_norm, n_norm = old_norms[oi], new_norms[ni]
+                if o_norm == n_norm:
+                    unchanged += 1
+                    continue
                 if o_norm != n_norm and (
                     (len(o_norm) >= _MOVE_MIN_CHARS and new_pool[o_norm] > 0)
                     or (len(n_norm) >= _MOVE_MIN_CHARS and old_pool[n_norm] > 0)
@@ -567,10 +614,12 @@ def structured_diff(
                         "changes": _intra_changes(old_texts[oi], new_texts[ni]),
                     }
                 )
-            for oi in range(i1 + pairs, i2):
-                deleted.append({"old_index": oi})
-            for ni in range(j1 + pairs, j2):
-                inserted.append({"new_index": ni})
+            for oi in range(i1, i2):
+                if oi not in paired_old:
+                    deleted.append({"old_index": oi})
+            for ni in range(j1, j2):
+                if ni not in paired_new:
+                    inserted.append({"new_index": ni})
         elif op == "delete":
             for oi in range(i1, i2):
                 deleted.append({"old_index": oi})

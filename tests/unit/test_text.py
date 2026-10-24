@@ -5,7 +5,6 @@ paragraph CRUD, revision-XML preservation.
 import re
 import shutil
 import zipfile
-from pathlib import Path
 
 import pytest
 from docx import Document
@@ -18,8 +17,9 @@ from word_mcp.core.errors import (
 )
 from word_mcp.core.package import DocxPackage, qn
 from word_mcp.ops import read, text as t
+from make_corpus import corpus_dir
 
-CORPUS = Path(__file__).resolve().parents[1] / "corpus"
+CORPUS = corpus_dir()  # this session's synthetic corpus (tests/make_corpus.py)
 
 
 @pytest.fixture
@@ -151,7 +151,7 @@ def test_replace_preserves_revision_xml(tracked):
     pkg = DocxPackage(tracked)
     revs_before = read.get_tracked_changes(pkg)
     # Replace a word that exists in plain text.
-    t.search_and_replace(pkg, [{"find": "Mitzen", "replace": "MITZEN"}])
+    t.search_and_replace(pkg, [{"find": "Thistlewood", "replace": "THISTLEWOOD"}])
     pkg.save(do_backup=False)
 
     pkg2 = DocxPackage(tracked)
@@ -299,8 +299,10 @@ def test_paragraph_format_batch(tables_doc):
 
 def test_apply_style_by_name_or_id(long_doc):
     pkg = DocxPackage(long_doc)
+    # a paragraph of a content control (index None) reads in its place
     target = next(
-        p["index"] for p in read.get_paragraphs(pkg) if len(p["text"]) > 30
+        p["index"] for p in read.get_paragraphs(pkg)
+        if p["index"] is not None and len(p["text"]) > 30
     )
     result = t.apply_style(pkg, [target], "Heading2")
     assert result["style_id"]

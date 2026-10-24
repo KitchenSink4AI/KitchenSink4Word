@@ -270,10 +270,16 @@ VICTIM = textwrap.dedent("""\
 
     target, record, flag, hold = (
         sys.argv[2], sys.argv[3], sys.argv[4], float(sys.argv[5]))
+    release = sys.argv[6] if len(sys.argv) > 6 else None
     with write_lock(target):
         start = time.time()
         open(flag, "w").close()          # tell the parent the lock is held
-        time.sleep(hold)
+        if release:                      # held until the parent says, at most `hold`
+            until = time.monotonic() + hold
+            while not os.path.exists(release) and time.monotonic() < until:
+                time.sleep(0.05)
+        else:
+            time.sleep(hold)
         end = time.time()
     with open(record, "w", encoding="utf-8") as fh:
         json.dump({"pid": os.getpid(), "start": start, "end": end}, fh)
@@ -319,13 +325,19 @@ def test_four_concurrent_writers_cannot_steal_a_half_written_lock(tmp_path):
     doc = _make_doc(tmp_path)
     lock = safesave.slot_dir(doc, create=True) / safesave.LOCK_FILE_NAME
     flag = tmp_path / "held.flag"
+    release = tmp_path / "release.flag"
     victim_record = tmp_path / "victim.json"
-    hold = 3.0
+    # The holder keeps its lock until every contender has answered (at most
+    # 120 s), so each contender's whole wait falls inside the hold however
+    # slowly a loaded machine starts it. A fixed 3 s hold let a contender that
+    # started late find the lock free and enter after it, legitimately, which
+    # failed the refusal check below although nothing was stolen.
+    hold = 120.0
     contender_wait = 1.5
 
     victim = subprocess.Popen(
         [sys.executable, "-X", "utf8", "-c", VICTIM,
-         str(SRC), str(doc), str(victim_record), str(flag), str(hold)],
+         str(SRC), str(doc), str(victim_record), str(flag), str(hold), str(release)],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
     try:
@@ -359,6 +371,7 @@ def test_four_concurrent_writers_cannot_steal_a_half_written_lock(tmp_path):
             )
             results.append(json.loads(record.read_text(encoding="utf-8")))
     finally:
+        release.touch()
         _, verr = victim.communicate(timeout=120)
         assert victim.returncode == 0, (
             f"victim crashed: {verr.decode('utf-8', 'replace')}"

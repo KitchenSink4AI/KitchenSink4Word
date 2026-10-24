@@ -19,7 +19,7 @@ Copyright (c) 2026 Alvut Consulting, LLC. KitchenSink4AI is a product line of
 Alvut Consulting, LLC.
 
 Not affiliated with, endorsed by, or sponsored by Microsoft Corporation.
-Microsoft and Word are trademarks of the Microsoft group of companies.
+Microsoft, Word, GitHub and Copilot are trademarks of the Microsoft group of companies.
 
 Required Notice: Copyright (c) 2026 Alvut Consulting, LLC
 (https://github.com/KitchenSink4AI/KitchenSink4Word)
@@ -42,8 +42,9 @@ Required dependencies:
 | `packaging` | Apache-2.0 OR BSD-2-Clause | Version comparison |
 | `pywin32` | PSF | Word COM integration (Windows only) |
 
-Development dependencies (not installed for normal use): `pytest` (MIT) and
-`pytest-timeout` (MIT).
+Development dependencies (not installed for normal use): `pytest` (MIT),
+`pytest-timeout` (MIT), `cryptography` (Apache-2.0 OR BSD-3-Clause), `build` (MIT)
+and `setuptools` (MIT). The edition build and its tests use the last three.
 
 ## Fonts
 

@@ -1,4 +1,4 @@
-"""Regressions for a batch of adversarial findings."""
+"""Regressions for the v1.4 adversarial-round findings."""
 
 import pytest
 
@@ -16,7 +16,7 @@ def _template(tmp_path):
     return tpl
 
 
-def test_long_filename_pattern_capped_not_midrun_crash(tmp_path):
+def test_f1_long_filename_pattern_capped_not_midrun_crash(tmp_path):
     tpl = _template(tmp_path)
     out = tmp_path / "out"
     rows = [{"name": "ok"}, {"name": "X" * 300}, {"name": "also ok"}]
@@ -27,7 +27,7 @@ def test_long_filename_pattern_capped_not_midrun_crash(tmp_path):
     assert all(len(p.name) <= 185 for p in produced)
 
 
-def test_midrun_oserror_reports_partial_outputs(tmp_path, monkeypatch):
+def test_f1_midrun_oserror_reports_partial_outputs(tmp_path, monkeypatch):
     tpl = _template(tmp_path)
     out = tmp_path / "out2"
     from word_mcp.ops import mailmerge as mm
@@ -49,7 +49,7 @@ def test_midrun_oserror_reports_partial_outputs(tmp_path, monkeypatch):
     assert len(list(out.glob("*.docx"))) == 1  # honest partial state
 
 
-def test_protection_creates_missing_settings_part(tmp_path):
+def test_f3_protection_creates_missing_settings_part(tmp_path):
     doc = tmp_path / "bare.docx"
     srv.create_document(str(doc))
     srv.insert_paragraphs(
@@ -78,7 +78,7 @@ def test_protection_creates_missing_settings_part(tmp_path):
     r = srv.set_document_protection(
         str(stripped), protection="readOnly", password="pw", backup=False
     )
-    assert r["protection"] == "readOnly"
+    assert r["protection"] == "read_only"
     state = srv.get_protection(str(stripped))
     assert state["protected"] is True
     # remove on a doc with no settings.xml is a clean no-op, not an error

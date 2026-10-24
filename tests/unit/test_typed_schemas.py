@@ -1,17 +1,18 @@
 """Guard: the schemas a client actually receives say what they accept.
 
 The word equivalent of KitchenSink4XL's tests/unit/test_typed_schemas.py,
-written for a real defect: ``live`` was declared
+written for a defect a field test hit: ``live`` was declared
 fourteen times as a bare ``live: str = "auto"``, so the advertised schema
 was a string with no vocabulary, and the only record of the three legal
-values was the refusal a caller reads after a failed call.
+values was the refusal a caller reads after a failed call. Two calls were
+spent guessing (``live="false"``, then ``live="file"``).
 
 Two checks, deliberately different in kind. The first walks every ``live``
 parameter on the whole surface and asserts the enum and a description,
 which catches a new tool declaring the bare str the day it is written. The
-second asserts that ``location`` did NOT grow a body, because that keeps
-the session bill down and a silent regression in it costs every session
-tokens without failing anything else.
+second asserts that ``location`` did NOT grow a body, because that is the
+rule that keeps the session bill down and a silent regression in it costs
+every session tokens without failing anything else.
 
 The whole surface is exercised, not the lite subset: a pack a session
 enables later ships the same schemas.
@@ -24,7 +25,8 @@ import json
 
 import pytest
 
-from word_mcp import packs, server  # noqa: F401  (import registers tools)
+from word_mcp import registry, server  # noqa: F401  (import registers ops)
+from word_mcp.surface import help as help_mod
 from word_mcp.core import locate, schemas
 
 #: Keys that carry no type information on their own.
@@ -32,11 +34,14 @@ _NON_TYPING_KEYS = {"title", "description", "default"}
 
 
 def _tools() -> dict:
-    return {t.name: t for t in asyncio.run(server.mcp.list_tools())}
+    """FAMILY SURFACE: each op's argument schema as word_help serves it
+    (the schema a client reads before a call); the ten wire tools carry
+    only {op, args} and are checked by test_family_surface.py."""
+    return {n: help_mod.args_schema(s) for n, s in registry.public_ops().items()}
 
 
 def _params(tool) -> dict:
-    return (getattr(tool, "parameters", None) or {}).get("properties", {}) or {}
+    return (tool or {}).get("properties", {}) or {}
 
 
 def _named(param: str) -> list[tuple[str, dict]]:
@@ -48,7 +53,7 @@ def _named(param: str) -> list[tuple[str, dict]]:
 
 
 def test_every_live_parameter_advertises_the_three_routes():
-    """The bare-string defect, as a standing guard.
+    """The field-test defect, as a standing guard.
 
     A bare ``str`` annotation is valid and useless: it tells a client the
     parameter takes text and leaves ``auto | force | off`` discoverable
@@ -94,7 +99,7 @@ def test_live_still_accepts_every_documented_route():
 
 
 def test_the_addressing_schema_stays_types_only():
-    """The cost decision, kept from drifting back by hand.
+    """The cost rule, kept from drifting back by hand.
 
     Eighteen tools take a ``location``. Enumerating the selector grammar on
     each of them was measured in the sibling repo at about 270 tokens per
@@ -121,7 +126,7 @@ def test_the_selector_vocabulary_is_documented_where_a_client_reads_it():
     """The grammar left the schema, so it must be somewhere a caller meets
     it: the server instructions at handshake, and the resolver's own
     refusals at the moment a caller gets the shape wrong."""
-    text = server.mcp.instructions or ""
+    text = server.instructions_for(server._license_policy.active())
     for selector in locate.SELECTORS:
         assert selector in text, (
             f"the {selector!r} selector is not named in the server "
@@ -139,7 +144,7 @@ def test_the_selector_vocabulary_is_documented_where_a_client_reads_it():
 
 
 def test_a_bad_selector_shape_teaches_the_whole_grammar():
-    """One failed call, not one per selector. A real session sent
+    """One failed call, not one per selector. The field test sent
     {"search": "text"} and got a refusal that named the search form only."""
     import tempfile
     from pathlib import Path
@@ -178,7 +183,7 @@ def test_the_schema_is_inlined_rather_than_referenced():
     not resolve $ref, so a shared $defs entry would make the weakest clients
     skip the tool. The cost is repetition, paid knowingly."""
     for name, tool in sorted(_tools().items()):
-        blob = json.dumps(getattr(tool, "parameters", None) or {})
+        blob = json.dumps(tool or {})
         assert "$ref" not in blob, f"{name} ships a $ref"
         assert "$defs" not in blob, f"{name} ships a $defs"
 

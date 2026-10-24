@@ -1,8 +1,7 @@
-"""Features: tracked-change writing, caption lists, note conversion.
+"""v1.1 features: tracked-change writing, caption lists, note conversion.
 (COM compare is tested in the gate script — it needs real Word.)"""
 
 import shutil
-from pathlib import Path
 
 import pytest
 from docx import Document
@@ -10,8 +9,9 @@ from docx import Document
 from word_mcp.core.errors import WordMcpError
 from word_mcp.core.package import DocxPackage
 from word_mcp.ops import notes, read, revisions as rv, tables as tb, text as tx, toc
+from make_corpus import corpus_dir
 
-CORPUS = Path(__file__).resolve().parents[1] / "corpus"
+CORPUS = corpus_dir()  # this session's synthetic corpus (tests/make_corpus.py)
 
 
 @pytest.fixture
@@ -122,7 +122,7 @@ def test_tracked_delete_and_reject(tables_doc):
     paras = read.get_paragraphs(pkg)
     victim = next(p for p in paras if len(p["text"]) > 80)
     result = tx.delete_paragraphs(
-        pkg, victim["index"], track=True, author="Chair"
+        pkg, victim["index"], track=True, author="Editor"
     )
     pkg.save(do_backup=False)
     assert result["deleted_tracked"] == 1
@@ -132,7 +132,7 @@ def test_tracked_delete_and_reject(tables_doc):
     assert n_paras == len(paras)
 
     pkg2 = DocxPackage(tables_doc)
-    rv.reject_revisions(pkg2, author="Chair")
+    rv.reject_revisions(pkg2, author="Editor")
     pkg2.save(do_backup=False)
     assert visible(tables_doc) == before
 

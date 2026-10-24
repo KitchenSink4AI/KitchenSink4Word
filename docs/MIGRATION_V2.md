@@ -1,9 +1,14 @@
 # Migrating from KitchenSink4Word v1.x to v2.0
 
+> **Going to 3.0 from 1.x?** This guide maps v1.x tool names to their 2.x names. Version 3.0
+> then groups the 2.x tools into ten tools that each take `{op, args}`, so a v1.x call takes two
+> lookups: the rename table below gives the 2.x name, and [`surface_map.md`](surface_map.md)
+> gives that name's tool and op in 3.0. Section 9 on packs describes 2.x only; 3.0 has no packs.
+
 v2.0 is a hard break: the 189-tool v1.6 surface was rebuilt as a
 consolidated set of 108 document tools (plus the two pack toggles,
 `enable_tools` and `disable_tools`). Every v1 capability survives; only
-the grammar changed. `src/word_mcp/data/v1_to_v2.json` is the machine-readable
+the grammar changed. `migration/v1_to_v2.json` is the machine-readable
 map (one entry per v1.6 tool), and `get_workflows("migrate-from-v1")`
 returns the short in-session recipe. This guide is the narrative version.
 
@@ -19,7 +24,7 @@ on demand. Second, selection accuracy: with 189 names, similar tools
 competed for the same task and agents picked wrong. v2 gives each
 concept exactly one name, built from a small verb table (`insert_`,
 `set_`, `manage_`, `list_elements`, `validate`, `delete_element`), so
-the right tool is the only candidate.
+the right tool is the one listed in the table.
 
 The consolidation also added two capabilities v1 never had:
 `get_document_view` (an anchored markdown projection of the document,
@@ -48,7 +53,7 @@ validated save). Section 6 covers when to switch to them.
 
 ## 3. The rename table
 
-The table below is generated from `src/word_mcp/data/v1_to_v2.json` by
+The table below is generated from `migration/v1_to_v2.json` by
 `scripts/generate_migration_table.py`. Regenerate it after any map
 change; do not edit it by hand.
 
@@ -451,7 +456,7 @@ All 189 v1.6 tools, grouped by their v2 destination (107 v2 tools receive them).
 
 | v1 tool | v2 call | parameter moves | notes |
 |---|---|---|---|
-| add_heading | `insert_paragraphs` | `text` -> `paragraphs[0].text`; `level` -> `paragraphs[0].heading_level`; `after_index` -> `location.paragraph`; `after_anchor` -> `location.search.text` | merged; heading_level maps to the Heading style, or to outlineLvl on outline-based documents (the NSU lesson); at_end=true -> omit location entirely (document-end default). |
+| add_heading | `insert_paragraphs` | `text` -> `paragraphs[0].text`; `level` -> `paragraphs[0].heading_level`; `after_index` -> `location.paragraph`; `after_anchor` -> `location.search.text` | merged; heading_level maps to the Heading style, or to outlineLvl on outline-based documents; at_end=true -> omit location entirely (document-end default). |
 | insert_paragraphs | `insert_paragraphs` | `after_index` -> `location.paragraph`; `before_index` -> `location.paragraph`; `after_anchor` -> `location.search.text` | after_index keeps the default position 'after'; before_index also sets location.position='before'; after_anchor becomes a search selector (v1 anchors matched paragraph plain text as a substring, same as the search selector); at_end=true -> omit location entirely (document-end default, the shared convention). Items gain optional heading_level. |
 
 ### -> `insert_reference_list`
@@ -973,8 +978,21 @@ What to know when a document is open in Word:
   if unsaved changes moved the target, the call refuses with
   `STALE_ANCHOR` and nothing is changed. Saving the document in Word
   (or `com_save_document`) always clears the refusal. Plain `paragraph`
-  indices keep the v1 contract (trusted as given; use `expect` on
-  `set_paragraph_text` to guard them).
+  indices are not checked against unsaved changes (use `expect` on
+  `set_paragraph_text` to guard them). On a saved document that Word
+  numbers differently from its file, because Word dropped custom XML
+  markup, wrote block alternate content or a repeating section as
+  ordinary paragraphs, or brought in imported content when it opened it,
+  an edit by index, by `search` or by an anchor refuses with
+  `STALE_ANCHOR` too. `search_and_replace` on the paragraph's words in the
+  open document works without a save. `com_save_document` writes the open
+  document into the file with the changes Word made on opening it, so the
+  refusal asks for the user's agreement first. The save writes the file
+  even when the document has no other change. Word's own Save button
+  writes nothing for a document it thinks is unchanged, so it may not.
+  Until then the open document's reads
+  give Word's numbers, not the file's; the refusal says what the saved
+  file's paragraph reads and which number Word gives it.
 - **Some sub-modes are file-only.** Markdown lists and pipe tables in
   `apply_edits` insert ops, format cloning
   (`inherit_format`/`copy_format_from`), `find_formatting` and `preview`
@@ -1000,9 +1018,10 @@ What to know when a document is open in Word:
   track-changes toggle, repair) kept their prefixes and semantics; see
   the rename table for the few that merged.
 
-## 9. Tiered loading (packs)
+## 9. Tiered loading (packs, 2.x only)
 
-A fresh v2 session exposes the 29-tool lite core (including the two
+Version 3.0 has no packs and no tiered loading: all ten tools are listed from the
+first message. For 2.x, a fresh v2 session exposes the 29-tool lite core (including the two
 toggles). The other 83 tools are grouped into seven packs:
 `references`, `review`, `academic`, `assembly`, `media-forms`,
 `com-live`, `protection-io`. Call `enable_tools(pack)` to add a pack

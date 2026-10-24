@@ -1,7 +1,11 @@
 [project]
-name = "kitchensink4word"
-version = "2.2.2"
-description = "Edit Word (.docx) files with your AI assistant: tracked changes, citations, tables, templates and live editing in Word on Windows. Local MCP server for Claude Code, Codex CLI and other MCP clients."
+# The shared editing core. It carries no licensing content and does not run
+# on its own: an edition distribution (kitchensink4word or
+# kitchensink4word-business, both under packages/) supplies the license
+# policy and the console commands.
+name = "kitchensink4word-core"
+version = "3.0.0"
+description = "Edit Word (.docx) files with your AI assistant: 231 actions, a backup before every change, tracked changes, citations, templates and live editing in Word on Windows. Local MCP server for Claude Code, Codex CLI and other MCP clients."
 readme = "README.md"
 license = "AGPL-3.0-only"
 license-files = ["LICENSE", "NOTICE.md"]
@@ -44,6 +48,11 @@ dependencies = [
 dev = [
     "pytest",
     "pytest-timeout",
+    "cryptography>=42",
+    "build",
+    # The edition build runs `python -m build --no-isolation`, so the backend
+    # has to be present in the environment running the tests.
+    "setuptools>=77",
 ]
 
 [project.urls]
@@ -52,9 +61,9 @@ Documentation = "https://github.com/KitchenSink4AI/KitchenSink4Word#readme"
 Repository = "https://github.com/KitchenSink4AI/KitchenSink4Word"
 Issues = "https://github.com/KitchenSink4AI/KitchenSink4Word/issues"
 
-[project.scripts]
-word-mcp = "word_mcp.server:main"
-kitchensink4word = "word_mcp.server:main"
+# No [project.scripts]. The core cannot start without an injected policy, so
+# the console commands live on the edition distributions in packages/ and
+# keep their existing public names there.
 
 [build-system]
 requires = ["setuptools>=77"]
@@ -63,12 +72,14 @@ build-backend = "setuptools.build_meta"
 [tool.setuptools.packages.find]
 where = ["src"]
 
-[tool.setuptools.package-data]
-word_mcp = ["data/*.json"]
-
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 timeout = 120
+# An unarmed timeout is no timeout; refuse to run without the plugin.
+required_plugins = ["pytest-timeout"]
 markers = [
     "live: needs an interactive Word instance (auto-skipped where Word is unavailable)",
+    "hidden_word: runs on a private hidden Word of the test's own (skipped where Word is not installed)",
+    "public_copy: release gate on README/site figures; runs only with KS4W_RELEASE_GATE=1",
+    "business_sources: needs the Business edition's sources, which the published Community tree does not carry",
 ]

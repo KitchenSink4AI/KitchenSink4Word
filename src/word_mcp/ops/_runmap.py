@@ -37,7 +37,11 @@ class Segment:
 def _in_deleted(el) -> bool:
     parent = el.getparent()
     while parent is not None:
-        if etree.QName(parent).localname in ("del", "moveFrom"):
+        name = etree.QName(parent).localname
+        if name == "del" or (name == "moveFrom" and not any(
+                etree.QName(a).localname == "moveTo" for a in parent.iterancestors())):
+            # a move-from inside a move-to is moved-in text: Word ignores
+            # the inner mark (read.ignored_move_from)
             return True
         parent = parent.getparent()
     return False
@@ -59,6 +63,8 @@ def _in_textbox(el, stop) -> bool:
 def build_map(p: etree._Element) -> tuple[str, list[Segment]]:
     """Visible text of the paragraph plus segments mapping offsets to
     elements. Text inside text boxes is EXCLUDED (see _in_textbox)."""
+    from .read import _in_ignorable
+
     segments: list[Segment] = []
     parts: list[str] = []
     pos = 0
@@ -67,12 +73,16 @@ def build_map(p: etree._Element) -> tuple[str, list[Segment]]:
             continue
         if _in_textbox(r, p):
             continue
+        if _in_ignorable(r, p):
+            continue  # an element of an ignorable namespace: Word skips it
         for child in r:
             tag = etree.QName(child).localname
             text = None
             atomic = False
             if tag == "t":
-                text = child.text or ""
+                # a literal line break inside w:t displays as a space;
+                # same length, so offsets into the element stay exact.
+                text = (child.text or "").translate({10: " ", 13: " "})
             elif tag == "tab":
                 text, atomic = "\t", True
             elif tag == "br":
@@ -89,6 +99,45 @@ def build_map(p: etree._Element) -> tuple[str, list[Segment]]:
             parts.append(text)
             pos += len(text)
     return "".join(parts), segments
+
+
+def hidden_spans(p: etree._Element, segments: list[Segment]) -> list[tuple[int, int]]:
+    """The offsets, in build_map's text, of text Word does not show: the
+    stored result of a field nested in another field's code (read.shown_runs).
+    Word's Find and Replace do not see it; redaction still reaches it through
+    build_map."""
+    from .read import shown_runs
+
+    shown = set(shown_runs(p))
+    spans: list[tuple[int, int]] = []
+    for seg in segments:
+        if seg.run in shown:
+            continue
+        if spans and spans[-1][1] == seg.start:
+            spans[-1] = (spans[-1][0], seg.end)
+        else:
+            spans.append((seg.start, seg.end))
+    return spans
+
+
+def touches(spans: list[tuple[int, int]], start: int, end: int) -> bool:
+    """Whether [start, end) overlaps any of `spans`."""
+    return any(a < end and b > start for a, b in spans)
+
+
+def without(text: str, spans: list[tuple[int, int]], lo: int, hi: int) -> str:
+    """text[lo:hi] with the characters inside `spans` left out."""
+    lo, hi = max(0, lo), min(len(text), hi)
+    out, pos = [], lo
+    for a, b in spans:
+        if b <= pos or a >= hi:
+            continue
+        if a > pos:
+            out.append(text[pos:a])
+        pos = max(pos, b)
+    if pos < hi:
+        out.append(text[pos:hi])
+    return "".join(out)
 
 
 def replace_range(
@@ -154,8 +203,11 @@ def _remove_child(seg: Segment) -> None:
 
 def _preserve_space(t: etree._Element) -> None:
     text = t.text or ""
+    space = "{http://www.w3.org/XML/1998/namespace}space"
     if text != text.strip() or text == "":
-        t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+        t.set(space, "preserve")
+    elif t.get(space) == "preserve" and any(c in text for c in "\t\n\r"):
+        pass  # kept control characters: without preserve Word shows each as a space
     else:
         t.attrib.pop("{http://www.w3.org/XML/1998/namespace}space", None)
 
@@ -167,6 +219,33 @@ def _clone_run_shell(run: etree._Element) -> etree._Element:
     if rpr is not None:
         new_run.append(copy.deepcopy(rpr))
     return new_run
+
+
+#: Characters after which an inserted citation or reference needs no space.
+_NO_SPACE_AFTER = "([{\u201c\u2018\"'/-"
+
+
+def leading_space_run(p: etree._Element, end: int, after_run: etree._Element):
+    """A run holding one space, formatted like after_run, when the character
+    before position `end` of the paragraph is not whitespace or an opening
+    bracket or quote; else None (an inserted
+    citation or cross-reference used to fuse onto the previous word)."""
+    import copy as _copy
+
+    text, _ = build_map(p)
+    if end <= 0 or end > len(text):
+        return None
+    prev = text[end - 1]
+    if prev.isspace() or prev in _NO_SPACE_AFTER:
+        return None
+    r = etree.Element(qn("w:r"))
+    rpr = after_run.find(qn("w:rPr")) if after_run is not None else None
+    if rpr is not None:
+        r.append(_copy.deepcopy(rpr))
+    t = etree.SubElement(r, qn("w:t"))
+    t.text = " "
+    t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+    return r
 
 
 def split_for_range(
@@ -206,16 +285,23 @@ def split_for_range(
         lo = max(start - seg.start, 0)
         hi = min(end - seg.start, len(text))
         pre, mid, post = text[:lo], text[lo:hi], text[hi:]
+        # every piece carries the original's xml:space, so a tab, line feed or
+        # carriage return the text keeps inside a piece still shows as written
+        was = seg.el.get("{http://www.w3.org/XML/1998/namespace}space")
         if pre:
             pre_run = _clone_run_shell(run)
             t = etree.SubElement(pre_run, qn("w:t"))
             t.text = pre
+            if was is not None:
+                t.set("{http://www.w3.org/XML/1998/namespace}space", was)
             _preserve_space(t)
             run.addprevious(pre_run)
         if post:
             post_run = _clone_run_shell(run)
             t = etree.SubElement(post_run, qn("w:t"))
             t.text = post
+            if was is not None:
+                t.set("{http://www.w3.org/XML/1998/namespace}space", was)
             _preserve_space(t)
             run.addnext(post_run)
         seg.el.text = mid

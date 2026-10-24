@@ -1,7 +1,7 @@
-"""Docs consistency: the generated rename table in docs/MIGRATION_V2.md
-must be current against src/word_mcp/data/v1_to_v2.json (regenerate-and-diff,
-so a stale guide fails red), and the guide's live-routed tool list must
-agree with the server's actual routing."""
+"""Docs consistency: the generated rename table in
+docs/MIGRATION_V2.md must be current against migration/v1_to_v2.json
+(regenerate-and-diff, so a stale guide fails red), and the live-parity
+table must agree with the server's actual routing."""
 
 from __future__ import annotations
 
@@ -11,8 +11,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 GUIDE = ROOT / "docs" / "MIGRATION_V2.md"
+PARITY = ROOT / "docs" / "internal" / "live_parity_v2.md"
 BEGIN = ("<!-- BEGIN GENERATED RENAME TABLE "
          "(scripts/generate_migration_table.py) -->")
 END = "<!-- END GENERATED RENAME TABLE -->"
@@ -27,9 +30,11 @@ def _routed_tools() -> set[str]:
     for node in ast.walk(ast.parse(src)):
         if not isinstance(node, ast.FunctionDef):
             continue
+        # family surface: ops register through @_op (v2 used @_tool("pack"))
         deco = any(
-            isinstance(d, ast.Call) and isinstance(d.func, ast.Name)
-            and d.func.id == "_tool"
+            (isinstance(d, ast.Name) and d.id == "_op")
+            or (isinstance(d, ast.Call) and isinstance(d.func, ast.Name)
+                and d.func.id == "_tool")
             for d in node.decorator_list
         )
         if not deco:
@@ -80,3 +85,26 @@ def test_guide_live_list_matches_server_routing():
     assert listed == routed, (
         f"guide says {sorted(listed)}, server routes {sorted(routed)}"
     )
+
+
+@pytest.mark.skipif(
+    not PARITY.is_file(),
+    reason="needs docs/internal/live_parity_v2.md, which the public release does not include")
+def test_parity_table_matches_server_routing():
+    """Spot checks on docs/internal/live_parity_v2.md: routed set current,
+    row per tool, no regression entries."""
+    routed = _routed_tools()
+    text = PARITY.read_text(encoding="utf-8")
+    m = re.search(r"- v2 live-routed tools \((\d+)\): (.+)", text)
+    assert m, "routed-tools summary line missing"
+    listed = {t.strip() for t in m.group(2).split(",")}
+    assert int(m.group(1)) == len(routed) and listed == routed, (
+        "parity table routed set is stale; rerun "
+        "scripts/generate_live_parity.py"
+    )
+    rows = re.findall(r"^\| (\w+) \|", text, re.M)
+    # one row per registered tool (minus the header row's 'v2' cell)
+    tool_rows = [r for r in rows if r != "v2"]
+    assert len(tool_rows) == len(set(tool_rows)) >= 100
+    assert "DEFECT:" not in text, "parity table records a live regression"
+    assert "—" not in text

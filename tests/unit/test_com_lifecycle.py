@@ -11,26 +11,27 @@ Three failures stacked in four lines. Documents this instance still had
 open were never closed, and Word refuses to Quit an instance holding one
 it considers unsaved. The refusal was suppressed, so nothing recorded that
 the instance had not gone. The PID record was then dropped without anyone
-checking whether the process had actually exited, which left WINWORD.EXE
-/Automation -Embedding processes running long after the calls that made
-them had returned.
+checking whether the process had actually exited. That is how
+a field test found two WINWORD.EXE with /Automation -Embedding
+still running long after the calls that made them had returned.
 
 These tests drive the finally block with a fake app object, because the
 failure is in the bookkeeping and a fake can be made to refuse Quit on
 demand, which a real Word cannot. One live test at the end does the
 round trip against a real hidden Word where one is installed.
 
-SAFETY RULE. Nothing in this package force-ends a process, on any path:
-not a survivor of Quit, not a timed-out operation, not at interpreter exit.
-The instance a call starts is released with an orderly Quit() on its own COM
-object. Ownership needs positive evidence and a failed reading is a no: an
-unreadable process table is unknown, never empty, and an unreadable command
-line owns nothing. A source guard and the behavioural tests below pin all
-of it.
+SAFETY: THE KITCHENSINK4PPT 1.3.1 RULE. Nothing in this package
+force-ends a process, on any path: not a survivor of Quit, not a
+timed-out operation, not at interpreter exit. The instance a call starts
+is released with an orderly Quit() on its own COM object. Ownership needs
+positive evidence and a failed reading is a no: an unreadable process
+table is unknown, never empty, and an unreadable command line owns
+nothing. A source guard and the behavioural tests below pin all of it.
 """
 
 from __future__ import annotations
 
+import ast
 import pathlib
 import subprocess
 import sys
@@ -59,7 +60,22 @@ class _FakeDocuments:
     def __call__(self, index):  # Documents(1)
         doc = self
 
+        class _Window:
+            Visible = False  # the server's own documents are never shown
+
+        class _Windows:
+            Count = 1
+
+            def __call__(self, i):
+                return _Window()
+
         class _Doc:
+            # An untitled document the server's Word made, as a comparison is.
+            FullName = "Document1"
+            Path = ""
+            Saved = True
+            Windows = _Windows()
+
             def Close(self, mode):  # noqa: N802 - COM casing
                 if doc.refuse:
                     raise RuntimeError("document is in use")
@@ -77,7 +93,12 @@ class _FakeApp:
         self.Documents = _FakeDocuments(docs, refuse=refuse_close)
         self.quit_raises = quit_raises
         self.quit_calls = 0
-        self.Visible = True
+        # A fresh automation Word: hidden and not under the user's control.
+        # (A visible one, or one holding a document the server did not open,
+        # is the user's and is never quit: test_a_users_document_in_the_
+        # servers_word_is_kept.py.)
+        self.Visible = False
+        self.UserControl = False
         self.DisplayAlerts = None
 
     def Quit(self, mode):  # noqa: N802 - COM casing
@@ -190,7 +211,8 @@ def test_an_unreadable_or_foreign_command_line_owns_nothing(
         monkeypatch, no_process_is_ended, reading):
     """None is "could not read", and that owns nothing, exactly like a
     definite no. No claim is made about the process and no advice is
-    given about ending it."""
+    given about ending it. (2.2.0 onward briefly treated None as licence
+    to proceed with a kill; that rule is gone with the kill itself.)"""
     app = _FakeApp(quit_raises=True)
     monkeypatch.setattr(bridge, "_survivors", lambda pids, **kw: set(pids))
     monkeypatch.setattr(bridge, "_is_automation_instance",
@@ -362,33 +384,156 @@ def test_a_readable_start_records_the_one_new_pid(monkeypatch):
 # ------------------------------ 5. a timed-out operation ends nothing
 
 
-def test_nothing_in_the_package_can_end_a_process():
-    """The KitchenSink4PPT 1.3.1 source guard, over the whole package.
-    Force-ending is easy to reintroduce and expensive to notice, so its
-    absence is asserted at the source. (os.kill(pid, 0) in xproc and
-    safesave is a POSIX liveness probe that never runs on Windows, and is
-    not one of the routes this guard claims.)"""
-    root = pathlib.Path(word_mcp.__file__).parent
+#: Routes the package may never use to end a process, outside the one
+#: identity-checked function. Hardened further:
+#: split strings, getattr lookups, os.kill with a real signal, .kill() /
+#: .terminate() and the signal module are all caught, not only plain words.
+_KILL_TEXT = ("taskkill", "terminateprocess")
+
+
+def _folded_strings(node):
+    """String constants and +-concatenations of them, folded."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, right = _folded_strings(node.left), _folded_strings(node.right)
+        if left is not None and right is not None:
+            return left + right
+    if isinstance(node, ast.JoinedStr):
+        return "".join(v.value for v in node.values
+                       if isinstance(v, ast.Constant) and isinstance(v.value, str))
+    return None
+
+
+def _is_liveness_probe(node) -> bool:
+    """os.kill(pid, 0) exactly: the POSIX liveness probe."""
+    return (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "kill" and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "os" and len(node.args) == 2
+            and isinstance(node.args[1], ast.Constant) and node.args[1].value == 0)
+
+
+def _process_ending_routes(root):
+    """file:line entries for every process-ending route in the package,
+    outside bridge._end_owned_word_at_exit."""
     offenders = []
     for path in sorted(root.rglob("*.py")):
-        body = path.read_text(encoding="utf-8")
-        for forbidden in ("taskkill", "TerminateProcess", ".Terminate("):
-            if forbidden in body:
-                offenders.append(
-                    f"{path.relative_to(root)} contains {forbidden}"
-                )
+        rel = path.relative_to(root).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        allowed = range(0)
+        if rel == "com/bridge.py":
+            fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
+                      and n.name == "_end_owned_word_at_exit")
+            allowed = range(fn.lineno, fn.end_lineno + 1)
+        probes = {id(n.func) for n in ast.walk(tree) if _is_liveness_probe(n)}
+        if rel == "core/update_flow.py":
+            # The one narrow allowance: the two `proc.kill()` calls that end the
+            # uv child this module itself started (the 120 s timeout in _run_uvx,
+            # and shutdown() at server exit). They kill a Popen handle, never a
+            # process found by name or pid. Matched by file plus the exact call
+            # text; any other kill in that file is still an offender.
+            probes |= {id(n.func) for n in ast.walk(tree)
+                       if isinstance(n, ast.Call) and ast.unparse(n) == "proc.kill()"}
+        for node in ast.walk(tree):
+            line = getattr(node, "lineno", 0)
+            if line in allowed:
+                continue
+            text = _folded_strings(node)
+            if text is not None and any(k in text.lower() for k in _KILL_TEXT):
+                offenders.append(f"{rel}:{line} string {text!r}")
+            if isinstance(node, ast.Attribute):
+                if node.attr in ("TerminateProcess", "Terminate", "kill", "terminate",
+                                 "killpg") and id(node) not in probes:
+                    offenders.append(f"{rel}:{line} .{node.attr}")
+                if isinstance(node.value, ast.Name) and node.value.id == "signal":
+                    offenders.append(f"{rel}:{line} signal.{node.attr}")
+            if isinstance(node, ast.Import) and any(a.name == "signal" for a in node.names):
+                offenders.append(f"{rel}:{line} imports signal")
+            if isinstance(node, ast.ImportFrom) and node.module == "signal":
+                offenders.append(f"{rel}:{line} imports from signal")
+    return offenders
+
+
+def test_nothing_in_the_package_can_end_a_process_except_its_own_word_at_exit():
+    """The KitchenSink4PPT 1.3.1 source guard, over the whole package, as
+    narrowed to two cases: at server exit
+    and when a hung operation's timeout fires.
+    Every process-ending route may appear ONLY inside
+    bridge._end_owned_word_at_exit, which ends only a Word this server
+    started (journal pid plus creation time, re-read through one handle).
+    (os.kill(pid, 0) in xproc and safesave is a POSIX liveness probe that
+    never runs on Windows, and is not one of the routes this guard claims.)"""
+    root = pathlib.Path(word_mcp.__file__).parent
+    offenders = _process_ending_routes(root)
     assert not offenders, "; ".join(offenders)
+    # The allowance for core/update_flow.py covers exactly its two proc.kill()
+    # calls on the uv child it started, and nothing else.
+    flow = ast.parse((root / "core" / "update_flow.py").read_text(encoding="utf-8"))
+    assert sum(isinstance(n, ast.Call) and ast.unparse(n) == "proc.kill()"
+               for n in ast.walk(flow)) == 2
+    tree = ast.parse((root / "com" / "bridge.py").read_text(encoding="utf-8"))
+    fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
+              and n.name == "_end_owned_word_at_exit")
+    # The one route checks identity before it ends anything.
+    body = ast.unparse(fn)
+    assert body.index("_creation_time(") < body.index("TerminateProcess(")
+    assert body.index("winword.exe") < body.index("TerminateProcess(")
+    assert body.index("_is_automation_instance(") < body.index("TerminateProcess(")
 
 
-def test_there_is_no_exit_sweep_left_to_end_anything():
-    """An earlier design had an atexit sweep whose only job
-    was to force-end recorded instances. With nothing ever ended, it had
-    no job left and was removed rather than kept as a trap."""
+def _refs(root, name):
+    """Every function in the package that names `name`, every import of it
+    under any alias, and any getattr of it by string."""
+    hits = set()
+    for path in sorted(root.rglob("*.py")):
+        rel = path.relative_to(root).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for fn in ast.walk(tree):
+            if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
+                    (isinstance(n, ast.Name) and n.id == name)
+                    or (isinstance(n, ast.Attribute) and n.attr == name)
+                    or (isinstance(n, ast.ImportFrom) and any(a.name == name for a in n.names))
+                    for n in ast.walk(fn)):
+                hits.add(f"{rel}:{fn.name}")
+        for node in tree.body:
+            if isinstance(node, ast.ImportFrom) and any(a.name == name for a in node.names):
+                hits.add(f"{rel}:<module import>")
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                    and node.func.id == "getattr" and len(node.args) > 1
+                    and _folded_strings(node.args[1]) == name):
+                hits.add(f"{rel}:getattr")
+    return sorted(hits)
+
+
+def test_the_only_exit_path_is_the_bounded_drain_after_the_transport_closes():
+    """The unmerged field-test round added an atexit sweep whose only job
+    was to force-end recorded instances; it stays gone. The routes to the
+    one ending function are pinned: server.main's finally ->
+    _drain_com_workers -> bridge._drain_on_exit (the bounded wait), and
+    bridge._run_bounded -> _cancel_hung_call, which cancels
+    the call's deadline first, so no save can start after it. No op reaches
+    either directly."""
     src = pathlib.Path(bridge.__file__).read_text(encoding="utf-8")
     assert "atexit" not in src
     assert not hasattr(bridge, "_sweep_invisible_instances")
     assert not hasattr(bridge, "_kill_pids")
     assert not hasattr(bridge, "_kill_invisible_for_thread")
+    root = pathlib.Path(word_mcp.__file__).parent
+    assert _refs(root, "_end_owned_word_at_exit") == [
+        "com/bridge.py:_cancel_hung_call", "com/bridge.py:_drain_on_exit"]
+    assert _refs(root, "_cancel_hung_call") == ["com/bridge.py:_run_bounded"]
+    assert _refs(root, "_drain_on_exit") == ["server.py:_drain_com_workers"]
+    assert _refs(root, "_drain_com_workers") == ["server.py:main"]
+    tree = ast.parse(src)
+
+    def fn_src(name):
+        return ast.unparse(next(n for n in tree.body if isinstance(n, ast.FunctionDef)
+                                and n.name == name))
+    drain = fn_src("_drain_on_exit")
+    assert drain.index(".join(") < drain.index("_end_owned_word_at_exit(")
+    cancel = fn_src("_cancel_hung_call")
+    assert cancel.index(".cancel()") < cancel.index("_end_owned_word_at_exit(")
 
 
 def _stuck_run(monkeypatch, *, record=None, dialogs_up=None):
@@ -453,18 +598,20 @@ def test_a_timeout_names_the_dialog_that_is_up(
 
 def test_a_worker_that_finishes_in_the_grace_window_is_a_success(
         monkeypatch):
-    """R6-1: the deadline cancels nothing, so an operation that finishes
+    """The deadline cancels nothing, so an operation that finishes
     while the refusal is being considered has succeeded, and saying it
-    timed out would be a false failure the caller acts on."""
+    timed out would be a false failure the caller acts on. The grace is as
+    long as the timeout here (never longer than the timeout), so
+    a 2 s bound has until 4 s and the worker finishes at 3 s."""
     from word_mcp.com import dialogs
 
     monkeypatch.setattr(dialogs, "pending_dialogs", lambda pids=None: [])
     gate = threading.Event()
-    finish = threading.Timer(1.5, gate.set)
+    finish = threading.Timer(3.0, gate.set)
     finish.start()
     try:
         out = bridge._run_bounded(
-            "grace-op", 0.5, lambda: (gate.wait(30), {"ok": 1})[1]
+            "grace-op", 2.0, lambda: (gate.wait(30), {"ok": 1})[1]
         )
     finally:
         finish.cancel()
@@ -479,7 +626,7 @@ def test_a_worker_that_fails_in_the_grace_window_raises_its_own_error(
 
     monkeypatch.setattr(dialogs, "pending_dialogs", lambda pids=None: [])
     gate = threading.Event()
-    finish = threading.Timer(1.5, gate.set)
+    finish = threading.Timer(3.0, gate.set)
     finish.start()
 
     def fails_late():
@@ -488,7 +635,7 @@ def test_a_worker_that_fails_in_the_grace_window_raises_its_own_error(
 
     try:
         with pytest.raises(TargetNotFound, match="own answer"):
-            bridge._run_bounded("grace-err", 0.5, fails_late)
+            bridge._run_bounded("grace-err", 2.0, fails_late)
     finally:
         finish.cancel()
         gate.set()
@@ -574,7 +721,7 @@ def _word_available() -> bool:
 @pytest.mark.skipif(not _word_available(),
                     reason="Word/pywin32 not available on this machine")
 def test_a_real_hidden_instance_leaves_no_orphan(tmp_path):
-    """The end-to-end shape of the orphan defect, against real Word.
+    """The end-to-end shape of the field-test defect, against real Word.
 
     The instance is created invisible, given a document (the state that
     used to make Quit refuse), and released by an orderly Quit. Nothing

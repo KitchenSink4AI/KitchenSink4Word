@@ -1,8 +1,9 @@
-"""v2 surface: templates, forms, content controls.
+"""The v2 surface for templates, forms and content controls (2.13).
 
 set_form_fields and set_content_control plus fill_template / mail_merge /
 insert_content_control identity smokes. Ops-level coverage stays in
-tests/unit/test_business_bundle.py.
+tests/unit/test_business_bundle.py (batch_apply and the deeper form/merge
+gates live there). The original v1 test file is untouched.
 """
 
 import csv
@@ -18,7 +19,7 @@ from word_mcp.core.package import DocxPackage, qn
 
 pytestmark = pytest.mark.skipif(
     not hasattr(srv, "set_form_fields"),
-    reason="v2 surface not registered",
+    reason="v2 surface not yet registered",
 )
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
@@ -90,7 +91,7 @@ def test_content_control_insert_set_roundtrip(tmp_path):
     doc.save(str(f))
 
     r = srv.insert_content_control(
-        str(f), tag="reviewer", after_anchor="Reviewed by:", text="TBD"
+        str(f), tag="reviewer", after_text="Reviewed by:", text="TBD"
     )
     assert ok(r)
     r2 = srv.set_content_control(str(f), value="Dr. Hopper", tag="reviewer")
@@ -121,7 +122,7 @@ def test_set_form_fields_checkbox_and_text(tmp_path):
     doc.add_paragraph("Name field follows.")
     doc.save(str(f))
     srv.insert_content_control(
-        str(f), tag="fullname", after_anchor="Name field", text=""
+        str(f), tag="fullname", after_text="Name field", text=""
     )
     r = srv.set_form_fields(str(f), {"fullname": "Ada Lovelace"})
     assert ok(r)

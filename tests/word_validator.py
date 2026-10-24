@@ -1,6 +1,6 @@
 """COM harness: open documents in invisible Word and fail on any repair prompt.
 
-Run at release gates (slow — launches real Word):
+Run at phase gates (slow — launches real Word):
     .venv/Scripts/python.exe -X utf8 tests/word_validator.py <file-or-dir> [...]
 
 A file passes only if Word opens it with no repair/recovery dialog and reports

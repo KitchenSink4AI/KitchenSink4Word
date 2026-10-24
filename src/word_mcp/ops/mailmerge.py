@@ -20,6 +20,7 @@ from pathlib import Path
 
 from lxml import etree
 
+from ..core import deadline as _deadline
 from ..core.errors import WordMcpError
 from ..core.package import DocxPackage, qn
 from ..core.sandbox import check_path
@@ -199,6 +200,44 @@ def _replace_mergefield(kind: str, payload, value: str) -> None:
             parent.remove(r)
 
 
+def _fill_as_paragraphs(p, start: int, end: int, value: str) -> None:
+    """The placeholder that is a paragraph's whole text, filled with a value
+    holding blank lines: one paragraph per block, each a copy of the
+    original (style and run formatting kept). Bookmarks, paragraph ids and
+    a section break riding the paragraph are not duplicated; the section
+    break moves to the last copy, where the original paragraph ended."""
+    import re as _re
+
+    blocks = _re.split(r"\n[ \t]*\n+", value)
+    original = copy.deepcopy(p)
+    _, segments = _runmap.build_map(p)
+    _runmap.replace_range(p, segments, start, end, blocks[0])
+    w14 = "http://schemas.microsoft.com/office/word/2010/wordml"
+    sect = p.find(f"{qn('w:pPr')}/{qn('w:sectPr')}")
+    last = p
+    for block in blocks[1:]:
+        clone = copy.deepcopy(original)
+        for tag in ("w:bookmarkStart", "w:bookmarkEnd"):
+            for el in list(clone.iter(qn(tag))):
+                el.getparent().remove(el)
+        for attr in ("paraId", "textId"):
+            clone.attrib.pop(f"{{{w14}}}{attr}", None)
+        csect = clone.find(f"{qn('w:pPr')}/{qn('w:sectPr')}")
+        if csect is not None:
+            csect.getparent().remove(csect)
+        _, csegs = _runmap.build_map(clone)
+        _runmap.replace_range(clone, csegs, start, end, block)
+        last.addnext(clone)
+        last = clone
+    if sect is not None and last is not p:
+        sect.getparent().remove(sect)
+        last_ppr = last.find(qn("w:pPr"))
+        if last_ppr is None:
+            last_ppr = etree.Element(qn("w:pPr"))
+            last.insert(0, last_ppr)
+        last_ppr.append(sect)
+
+
 def fill_template(pkg: DocxPackage, data: dict, *, missing: str = "error") -> dict:
     """Replace every {{name}} placeholder with data[name] (runmap-safe, first
     run's formatting preserved) and set MERGEFIELDs to their values as plain
@@ -223,7 +262,13 @@ def fill_template(pkg: DocxPackage, data: dict, *, missing: str = "error") -> di
 
     def value_for(name: str) -> str | None:
         if name in values:
-            return values[name]
+            value = values[name]
+            # Windows line ends ("\r\n", or a
+            # lone "\r") mean what "\n" means, so "P1\r\n\r\nP2" is two
+            # paragraphs like "P1\n\nP2", not one with two line breaks.
+            if isinstance(value, str) and "\r" in value:
+                value = value.replace("\r\n", "\n").replace("\r", "\n")
+            return value
         if missing == "empty":
             return ""
         return None  # skip
@@ -243,6 +288,17 @@ def fill_template(pkg: DocxPackage, data: dict, *, missing: str = "error") -> di
                 repl = value_for(name)
                 if repl is not None:
                     matches.append((m.start(), m.end(), name, repl))
+            # a value with a blank line ("\n\n") that fills a
+            # paragraph on its own becomes several paragraphs, each keeping
+            # the placeholder paragraph's style; a single "\n" anywhere is a
+            # line break (the save writes it as Word's w:br).
+            if (len(matches) == 1 and "\n\n" in matches[0][3]
+                    and text.strip() == text[matches[0][0]:matches[0][1]]):
+                start, end, name, repl = matches[0]
+                _fill_as_paragraphs(p, start, end, repl)
+                ph_counts[name] = ph_counts.get(name, 0) + 1
+                dirty = True
+                continue
             # Right-to-left on one snapshot: earlier offsets stay valid and
             # replacement text is never re-matched.
             for start, end, name, repl in reversed(matches):
@@ -340,7 +396,7 @@ def _cap_names(names: list, out_dir) -> list:
     """Windows path-length preflight: an over-long full path fails the OS
     write MID-RUN, after earlier rows already landed on disk. Budget covers
     the output dir, the atomic-save temp suffix, and MAX_PATH headroom."""
-    budget = 240 - len(str(out_dir)) - len(".word-mcp-tmp")
+    budget = 240 - len(str(out_dir)) - len(".12345678.word-mcp-tmp")
     if budget < 15:
         raise WordMcpError(
             f"output directory path is too long ({len(str(out_dir))} chars) "
@@ -392,6 +448,7 @@ def mail_merge(
 
     check_path(output_dir, "mail merge output")
     out_dir = Path(output_dir)
+    _deadline.commit_or_raise("the mail merge")  # point of no return
     out_dir.mkdir(parents=True, exist_ok=True)
     names = _cap_names(
         [
@@ -415,12 +472,16 @@ def mail_merge(
 
     per_row = []
     outputs = []
+    converted = None
     for i, (row, name) in enumerate(zip(rows, names), start=1):
         out_path = out_dir / name
         try:
             pkg = DocxPackage(template)
             fill = fill_template(pkg, row, missing=missing)
             pkg.save(out_path, do_backup=False)
+            # outputs are documents; a template's (.dotx/.dotm)
+            # content type would make Word refuse every one of them.
+            converted = converted or pkg.last_conform
         except OSError as exc:
             # honest partial-run reporting: earlier rows are on disk
             raise WordMcpError(
@@ -432,9 +493,12 @@ def mail_merge(
         per_row.append(
             {"row_index": i, "output": str(out_path), "total": fill["total"]}
         )
-    return {
+    result = {
         "rows": len(rows),
         "template": str(template),
         "outputs": outputs,
         "per_row": per_row,
     }
+    if converted:
+        result.update(converted)
+    return result

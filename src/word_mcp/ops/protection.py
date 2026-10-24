@@ -2,7 +2,8 @@
 hashing.
 
 The hash algorithm reproduces Word 365's rsaAES / SHA-512 / 100000-spin
-documentProtection byte-for-byte (verified against Word-generated files): the password runs through the legacy Office
+documentProtection byte-for-byte (verified against Word-generated files, see
+research/20260827_v12 topic 4): the password runs through the legacy Office
 15-char verifier-key derivation, is re-encoded as zero-padded uppercase hex in
 UTF-16LE, then salted-SHA-512 iterated with an appended little-endian counter.
 
@@ -24,6 +25,14 @@ from ..core.errors import WordMcpError
 from ..core.package import NSMAP, DocxPackage, qn
 
 _EDIT_MODES = ("readOnly", "comments", "trackedChanges", "forms")
+
+#: The surface's snake_case values and Word's own
+#: names, mapped onto the documentProtection w:edit values.
+MODE_FROM_VALUE = {"read_only": "readOnly", "comments": "comments",
+                   "tracked_changes": "trackedChanges", "forms": "forms",
+                   "readOnly": "readOnly", "trackedChanges": "trackedChanges"}
+VALUE_FROM_MODE = {"readOnly": "read_only", "comments": "comments",
+                   "trackedChanges": "tracked_changes", "forms": "forms"}
 
 _INIT = [
     0xE1F0, 0x1D0F, 0xCC9C, 0x84C0, 0x110C, 0x0E10, 0xF1CE, 0x313E,
@@ -111,7 +120,8 @@ def set_document_protection(
     off requires it; without, anyone can lift it in one click (still useful as
     a strong default). This is NOT encryption."""
     if edit not in _EDIT_MODES:
-        raise WordMcpError(f"edit must be one of {_EDIT_MODES}")
+        raise WordMcpError(
+            "protection must be one of read_only | comments | tracked_changes | forms | none")
     if not pkg.has_part("word/settings.xml"):
         _create_settings_part(pkg)
     root = pkg.root("word/settings.xml")
@@ -136,7 +146,7 @@ def set_document_protection(
     _settings_insert(root, dp)
     pkg.mark_dirty("word/settings.xml")
     return {
-        "protection": edit,
+        "protection": VALUE_FROM_MODE.get(edit, edit),
         "password_protected": bool(password),
         "restrict_formatting": restrict_formatting,
     }
@@ -184,9 +194,50 @@ def _create_settings_part(pkg: DocxPackage) -> None:
         pkg.mark_dirty("word/_rels/document.xml.rels")
 
 
-def remove_document_protection(pkg: DocxPackage) -> dict:
-    """Lift the editing restriction (works regardless of password — the hash
-    only gates Word's UI, not the XML)."""
+_SID_HASH = {4: "sha1", 12: "sha256", 13: "sha384", 14: "sha512"}
+_NAME_HASH = {"SHA-1": "sha1", "SHA-256": "sha256", "SHA-384": "sha384",
+              "SHA-512": "sha512"}
+
+
+def _has_password(dp: etree._Element) -> bool:
+    return bool(dp.get(qn("w:hash")) or dp.get(qn("w:hashValue")))
+
+
+def verify_protection_password(dp: etree._Element, password: str) -> bool | None:
+    """Does password match the restriction's hash? None when the hash uses
+    an algorithm this server cannot check (lift it in Word then). Both
+    attribute sets Word writes are read: the legacy cryptAlgorithmSid / hash
+    / salt / cryptSpinCount and the ISO algorithmName / hashValue /
+    saltValue / spinCount."""
+    if dp.get(qn("w:hashValue")):
+        algo = _NAME_HASH.get(dp.get(qn("w:algorithmName")) or "")
+        hash_b64, salt_b64 = dp.get(qn("w:hashValue")), dp.get(qn("w:saltValue"))
+        spin = dp.get(qn("w:spinCount"))
+    else:
+        try:
+            algo = _SID_HASH.get(int(dp.get(qn("w:cryptAlgorithmSid")) or 0))
+        except ValueError:
+            algo = None
+        hash_b64, salt_b64 = dp.get(qn("w:hash")), dp.get(qn("w:salt"))
+        spin = dp.get(qn("w:cryptSpinCount"))
+    if not algo or not hash_b64 or not salt_b64:
+        return None
+    try:
+        salt = base64.b64decode(salt_b64)
+        spins = int(spin or 0)
+    except (ValueError, TypeError):
+        return None
+    key = _legacy_key_utf16le(password)
+    h = hashlib.new(algo, salt + key).digest()
+    for i in range(spins):
+        h = hashlib.new(algo, h + i.to_bytes(4, "little")).digest()
+    return base64.b64encode(h).decode() == hash_b64
+
+
+def remove_document_protection(pkg: DocxPackage, password: str | None = None) -> dict:
+    """Lift the editing restriction. A restriction set WITH a password
+    is lifted only with that password, as in Word (the hash used to be
+    ignored, so anyone could lift it through this server)."""
     if not pkg.has_part("word/settings.xml"):
         # nothing to remove — explicit no-op, consistent with the
         # already-unprotected case
@@ -198,6 +249,25 @@ def remove_document_protection(pkg: DocxPackage) -> dict:
             "protection_removed": False,
             "note": "document was not protected; nothing changed",
         }
+    if _has_password(dp):
+        from ..core.errors import SurfaceRefusal
+
+        if password is None:
+            raise SurfaceRefusal(
+                "PROTECTED",
+                "this restriction was set with a password; pass it as password to "
+                "lift it (Word asks for it too). Nothing was changed.")
+        ok = verify_protection_password(dp, password)
+        if ok is None:
+            raise SurfaceRefusal(
+                "PROTECTED",
+                "this restriction's password uses a scheme this server cannot check; "
+                "lift it in Word (Review, Restrict Editing, Stop Protection). "
+                "Nothing was changed.")
+        if not ok:
+            raise SurfaceRefusal(
+                "PROTECTED", "the password does not match this restriction's password. "
+                "Nothing was changed.")
     root.remove(dp)
     pkg.mark_dirty("word/settings.xml")
     return {"protection_removed": True}
@@ -211,7 +281,7 @@ def get_protection(pkg: DocxPackage) -> dict:
         return {"protected": False}
     return {
         "protected": dp.get(qn("w:enforcement")) in ("1", "true", None),
-        "edit": dp.get(qn("w:edit")),
+        "edit": VALUE_FROM_MODE.get(dp.get(qn("w:edit")), dp.get(qn("w:edit"))),
         "password_protected": dp.get(qn("w:hash")) is not None,
         "restrict_formatting": dp.get(qn("w:formatting")) in ("1", "true"),
     }

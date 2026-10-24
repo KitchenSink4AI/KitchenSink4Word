@@ -379,10 +379,11 @@ def _scan_package(
         key = (part, where, find)
         if key not in seen:
             seen.add(key)
-            findings.append({"part": part, "where": where, "pattern": find})
+            # the part's name in the file (core.partview)
+            findings.append({"part": pkg.own_name(part), "where": where, "pattern": find})
 
     for name in pkg.part_names():
-        if not name.endswith((".xml", ".rels")):
+        if not name.lower().endswith((".xml", ".rels")):
             continue
         try:
             root = pkg.root(name)
@@ -438,6 +439,25 @@ def _not_examined(pkg: DocxPackage, excluded_parts: list[str]) -> list[dict]:
     mistake text redaction for full-content redaction."""
     out: list[dict] = []
     covered: set[str] = set()
+    # Content Word imports when it opens the file (altChunk) is text the user
+    # sees, not "binary": its own class, never folded into "other binary".
+    from .altchunks import find_alt_chunks
+
+    chunk_parts = list(dict.fromkeys(
+        c["chunk_part"] for c in find_alt_chunks(pkg) if c["chunk_part"]))
+    if chunk_parts:
+        covered.update(chunk_parts)
+        out.append(
+            {
+                "class": "imported content (altChunk)",
+                "parts": len(chunk_parts),
+                "names": chunk_parts[:20],
+                "reason": (
+                    "text Word imports and shows when it opens the file; "
+                    "not examined, so the document cannot be confirmed clean"
+                ),
+            }
+        )
     for prefix, label in _BINARY_CLASSES:
         parts = [n for n in pkg.part_names() if n.startswith(prefix)]
         if parts:
@@ -511,6 +531,11 @@ def redact_text(
     patterns = _validate_targets(targets)
     if not isinstance(replacement, str):
         raise WordMcpError("replacement must be a string (may be empty)")
+    # Imported content (altChunk) it cannot see: refuse before any change
+    # rather than report the document clean while that text remains.
+    from .altchunks import refuse_if_present
+
+    refuse_if_present(pkg, "redact_text")
     story_parts, excluded = _scoped_parts(pkg, scope)
 
     counts: dict[str, int] = {}
@@ -564,10 +589,14 @@ def verify_redaction(pkg: DocxPackage, targets: list[dict]) -> dict:
     OLE objects) are listed under not_examined, never silently trusted."""
     patterns = _validate_targets(targets)
     residual, parts_scanned = _scan_package(pkg, patterns)
+    not_examined = _not_examined(pkg, [])
+    # Imported content (altChunk) was not examined: never "clean" while it is
+    # there.
+    unread = any(e["class"] == "imported content (altChunk)" for e in not_examined)
     return {
-        "clean": not residual,
+        "clean": not residual and not unread,
         "residual": residual,
         "patterns_checked": len(patterns),
         "parts_scanned": parts_scanned,
-        "not_examined": _not_examined(pkg, []),
+        "not_examined": not_examined,
     }

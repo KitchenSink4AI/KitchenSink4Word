@@ -3,10 +3,12 @@ style definition, character styles, image alt text."""
 
 from __future__ import annotations
 
+import copy
 import datetime
 
 from lxml import etree
 
+from ..core import authorship as _authorship
 from ..core.errors import AmbiguousTarget, TargetNotFound, WordMcpError
 from ..core.package import DocxPackage, qn
 from .read import _outline_level, _style_outline_map, body_items, paragraph_text
@@ -132,22 +134,44 @@ def move_section(
 
 
 def list_section_blocks(pkg: DocxPackage) -> list[dict]:
-    """Headings with the size of each one's section block (for move planning)."""
+    """Headings with the size of each one's section block (for move planning).
+
+    One pass over the body: each heading's block runs to the next heading of
+    the same or a higher level, or to the body's own section properties, as
+    _section_block reads it. (Finding each heading again by its text, block
+    by block, took seconds on a long document.)"""
     from .read import get_outline
 
     outline = get_outline(pkg)
+    style_outline = _style_outline_map(pkg)
+    children = list(pkg.body())
+    found: dict[str, list[tuple[int, int]]] = {}
+    ends: dict[int, int] = {}
+    open_blocks: list[tuple[int, int]] = []          # (position, level), levels rising
+    for pos, child in enumerate(children):
+        local = etree.QName(child).localname
+        if local == "sectPr":
+            for start, _level in open_blocks:
+                ends[start] = pos
+            open_blocks = []
+            continue
+        if local != "p":
+            continue
+        level = _outline_level(child, style_outline)
+        if level is None:
+            continue
+        found.setdefault(paragraph_text(child).strip(), []).append((pos, level))
+        while open_blocks and open_blocks[-1][1] >= level:
+            ends[open_blocks.pop()[0]] = pos
+        open_blocks.append((pos, level))
+    for start, _level in open_blocks:
+        ends[start] = len(children)
     out = []
     for h in outline:
-        try:
-            block = _section_block(pkg, h["text"])
-            out.append(
-                {
-                    "heading": h["text"],
-                    "level": h["level"],
-                    "elements": len(block),
-                }
-            )
-        except AmbiguousTarget:
+        hits = found.get(h["text"].strip(), [])
+        if not hits:
+            raise TargetNotFound(f"no heading with text {h['text']!r}")
+        if len(hits) > 1:
             out.append(
                 {
                     "heading": h["text"],
@@ -156,6 +180,9 @@ def list_section_blocks(pkg: DocxPackage) -> list[dict]:
                     "note": "duplicate heading text; not addressable by name",
                 }
             )
+            continue
+        start = hits[0][0]
+        out.append({"heading": h["text"], "level": h["level"], "elements": ends[start] - start})
     return out
 
 
@@ -185,7 +212,7 @@ def _heading_inventory(pkg: DocxPackage) -> list[dict]:
 def _refuse_unstylable(pkg: DocxPackage, h: dict) -> None:
     """Refuse headings whose level does not come from a built-in Heading
     style: a direct outlineLvl override, or a custom style's outlineLvl.
-    Rewriting those safely needs the outlineLvl-aware writer workstream."""
+    Rewriting those safely needs an outlineLvl-aware writer."""
     from .read import _HEADING_STYLES, _style_id, _style_outline_map
 
     el = h["el"]
@@ -199,8 +226,8 @@ def _refuse_unstylable(pkg: DocxPackage, h: dict) -> None:
             "nothing was changed"
         )
     sid = _style_id(el)
-    if sid in _HEADING_STYLES:
-        return
+    if sid in getattr(_style_outline_map(pkg), "headings", _HEADING_STYLES):
+        return  # a built-in Heading style, by name
     if sid and sid in _style_outline_map(pkg):
         raise WordMcpError(
             f"{label} takes its heading level from custom style {sid!r} "
@@ -256,9 +283,11 @@ def change_heading_level(
             None,
         )
         if target is None:
+            more = len(headings) - 30
             raise TargetNotFound(
                 f"paragraph {paragraph_index} is not a heading (heading "
-                f"indices: {[h['paragraph_index'] for h in headings][:30]})"
+                f"indices: {[h['paragraph_index'] for h in headings][:30]}"
+                + (f" and {more} more; get_outline lists every one" if more > 0 else "") + ")"
             )
 
     affected = [target]
@@ -328,7 +357,13 @@ def set_document_properties(
     category: str | None = None,
     comments: str | None = None,
 ) -> dict:
-    """Set core document properties (File > Info metadata)."""
+    """Set core document properties (File > Info metadata). An `author` that is
+    an email address is never written: the name that would sign stands in
+    (core/authorship.py) and the result says so in one sentence, author_note."""
+    note = None
+    if _authorship.is_email(author):
+        author = _authorship.for_file(None)
+        note = _authorship.email_note(author)
     part = "docProps/core.xml"
     if not pkg.has_part(part):
         root = etree.Element(
@@ -375,7 +410,10 @@ def set_document_properties(
         if x
     ]
     pkg.mark_dirty(part)
-    return {"properties_set": changed}
+    out = {"properties_set": changed}
+    if note:
+        out["author_note"] = note
+    return out
 
 
 # ------------------------------------------------------------- style creation
@@ -421,10 +459,10 @@ def _merge_props(
     drop: dict[str, set[str]] | None = None,
 ) -> None:
     """Merge a freshly built pPr/rPr into an existing one: a property the
-    call addressed replaces its counterpart, everything else survives. ``drop`` names attributes the call
-    addressed by REMOVING them (w:hanging when a first-line indent is set:
-    an explicit zero still counts as specified and suppresses firstLine,
-    ECMA-376 17.3.1.12)."""
+    call addressed replaces its counterpart, everything else survives.
+    drop names attributes the call addressed by REMOVING them (w:hanging
+    when a first-line indent is set: an explicit zero still counts as
+    specified and suppresses firstLine, ECMA-376 17.3.1.12)."""
     for child in list(new):
         local = etree.QName(child).localname
         cur = existing.find(child.tag)
@@ -443,6 +481,11 @@ def _merge_props(
         elif local in _ATTRWISE_MERGE:
             for k, v in child.attrib.items():
                 cur.set(k, v)
+            if local == "rFonts":
+                # a named font replaces the theme font in that slot.
+                from .text import drop_theme_fonts
+
+                drop_theme_fonts(cur)
         else:
             existing.replace(cur, child)
             cur = child
@@ -454,7 +497,7 @@ def define_style(
     pkg: DocxPackage,
     *,
     style_id: str,
-    name: str,
+    name: str | None = None,
     style_type: str = "paragraph",
     based_on: str | None = None,
     next_style: str | None = None,
@@ -468,7 +511,8 @@ def define_style(
     (w:default, rsid, uiPriority, unaddressed formatting) are kept.
 
     based_on: omitted (None) means "Normal" when CREATING and "leave the
-    existing parent alone" when updating; "" clears the parent (a non-None default silently re-parented every
+    existing parent alone" when updating; "" clears the parent (
+    a non-None default silently re-parented every
     update call that did not mention it)."""
     import re
 
@@ -478,6 +522,17 @@ def define_style(
         raise WordMcpError("style_id: letters/digits/_/-, starting with a letter")
     if style_type == "character" and paragraph_formatting:
         raise WordMcpError("character styles cannot carry paragraph formatting")
+    if paragraph_formatting or character_formatting:
+        # A number of points sent as text is read ("14pt"), never repeated;
+        # what is no number of points refuses in plain words.
+        from .text import check_char_points, coerce_point_texts, validate_paragraph_numeric
+
+        if paragraph_formatting:
+            paragraph_formatting = coerce_point_texts(paragraph_formatting)
+            validate_paragraph_numeric(paragraph_formatting)
+        if character_formatting:
+            character_formatting = check_char_points(
+                coerce_point_texts(character_formatting))
 
     root = pkg.root("word/styles.xml")
     existing = None
@@ -499,11 +554,23 @@ def define_style(
         s = existing
         before = etree.tostring(existing)
     else:
+        if not name:
+            raise WordMcpError(
+                f"there is no style {style_id!r} yet, so this creates one and needs a "
+                "name (the name Word shows); to change an existing style, give its "
+                "style_id (get_styles lists them)")
         s = etree.SubElement(root, qn("w:style"))
         s.set(qn("w:type"), style_type)
         s.set(qn("w:styleId"), style_id)
-    _style_child(s, "name").set(qn("w:val"), name)
-    parent = "Normal" if (based_on is None and existing is None) else based_on
+    # updating a style no longer needs its name.
+    if name:
+        _style_child(s, "name").set(qn("w:val"), name)
+    if based_on is None and existing is None:
+        from .styleident import style_id as _builtin_id
+
+        parent = _builtin_id(pkg, "normal")  # the document's own Normal
+    else:
+        parent = based_on
     if parent == style_id:
         # A style cannot be based on itself (redefining Normal with the old
         # "Normal" default used to write exactly that).
@@ -597,8 +664,27 @@ def define_style(
             result["unchanged"] = True
     else:
         result["replaced"] = False
+    applied = _applied_formatting(character_formatting, paragraph_formatting)
+    if applied:
+        result["applied"] = applied
     pkg.mark_dirty("word/styles.xml")
     return result
+
+
+def _applied_formatting(*parts: dict | None) -> dict:
+    """The formatting a style call set, as stored: what the model sees is
+    what is in the file. A size sent as 28 reads back as size_pt 28, so a
+    model that meant half-points (14 pt) sees the difference. Word keeps font
+    sizes in half-points; a quarter point is cut to the half point below, as
+    the write does."""
+    out: dict = {}
+    for part in parts:
+        for key, value in (part or {}).items():
+            if key == "size_pt" and isinstance(value, (int, float)):
+                value = int(value * 2) / 2
+                value = int(value) if float(value).is_integer() else value
+            out[key] = copy.deepcopy(value)
+    return out
 
 
 def apply_character_style(
@@ -676,4 +762,6 @@ def set_image_alt_text(
     if title:
         docpr.set("title", title)
     pkg.mark_dirty()
-    return {"alt_text_set": image_index}
+    # this used to return the image INDEX under a name that reads as
+    # a count, so image 0 (often the floating one) answered "alt_text_set: 0".
+    return {"alt_text_set": True, "image_id": image_index}

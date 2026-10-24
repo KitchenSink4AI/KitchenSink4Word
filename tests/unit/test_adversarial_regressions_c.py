@@ -1,9 +1,13 @@
-"""Regression tests for a batch of adversarial findings.
+"""Regression tests for KitchenSink4Word v1.6 adversarial findings.
 
-Finding 1 (HIGH):  NaN/Inf crash in charts._num / _fmt_num
-Finding 2 (MEDIUM): Cross-process file creation race in safesave.write_lock
-Finding 3 (MEDIUM): Null byte in sandbox.check_path (defense-in-depth)
-Finding 4 (LOW):   Slot rotation raw PermissionError on held backup file
+Each test targets a specific finding. Tests are numbered after the finding
+and were written to FAIL against the code they were found in, confirming the
+bug existed; they now PASS.
+
+Finding 1: NaN/Inf crash in charts._num / _fmt_num
+Finding 2: Cross-process file creation race in safesave.write_lock
+Finding 3: Null byte in sandbox.check_path (defense-in-depth)
+Finding 4: Slot rotation raw PermissionError on held backup file
 """
 
 from __future__ import annotations
@@ -41,7 +45,7 @@ def _fresh_doc(where: Path, name: str = "doc.docx", text: str = "Anchor.") -> Pa
 
 
 # ==========================================================================
-# FINDING 1 (HIGH): NaN/Inf pass validation and crash with raw exceptions
+# FINDING 1: NaN/Inf pass validation and crash with raw exceptions
 # ==========================================================================
 
 
@@ -132,7 +136,7 @@ class TestFinding1_NanInf:
 
 
 # ==========================================================================
-# FINDING 2 (MEDIUM): Cross-process file creation race in write_lock
+# FINDING 2: Cross-process file creation race in write_lock
 # ==========================================================================
 
 
@@ -213,7 +217,7 @@ class TestFinding2_CreateRace:
 
 
 # ==========================================================================
-# FINDING 3 (MEDIUM): Null byte in path not explicitly rejected
+# FINDING 3: Null byte in path not explicitly rejected
 # ==========================================================================
 
 
@@ -254,21 +258,21 @@ class TestFinding3_NullByte:
 
 
 # ==========================================================================
-# FINDING 4 (LOW): Slot rotation surfaces raw PermissionError
+# FINDING 4: Slot rotation surfaces raw PermissionError
 # ==========================================================================
 
 
 class TestFinding4_SlotRotationPermError:
     """When another process holds a read handle on prev.docx, the slot
-    rotation must raise a typed WordMcpError, not a raw PermissionError."""
+    rotation must never surface as a raw PermissionError. The slots move
+    only after the new content is in place (two-phase rotation), so the
+    save goes through and the slot that could not move is a warning."""
 
     @pytest.mark.skipif(
         sys.platform != "win32",
         reason="PermissionError on open files is Windows-specific",
     )
-    def test_held_backup_raises_typed_error(self, tmp_path):
-        """Slot rotation while prev.docx is held open must raise
-        WordMcpError, not raw PermissionError."""
+    def test_held_backup_is_a_warning_not_a_raw_error(self, tmp_path):
         doc_path = _fresh_doc(tmp_path)
 
         # First mutation: creates prev.docx
@@ -281,8 +285,9 @@ class TestFinding4_SlotRotationPermError:
         d = safesave.slot_dir(doc_path)
         prev = d / safesave.PREV_SLOT
         assert prev.exists()
+        prev_before = prev.read_bytes()
 
-        # Hold prev.docx open with an exclusive read lock
+        # Hold prev.docx open (Python's open shares read and write, not delete)
         held_file = open(prev, "rb")
         hold_event = threading.Event()
 
@@ -294,16 +299,14 @@ class TestFinding4_SlotRotationPermError:
         holder.start()
 
         try:
-            # Second mutation: tries to rotate prev while it is held open
+            # Second mutation: prev cannot be replaced while it is held open
             pkg2 = DocxPackage(str(doc_path))
             search_and_replace(pkg2, [{"find": "Version 1.", "replace": "Version 2."}])
-            # This should raise WordMcpError, not PermissionError
-            with pytest.raises(WordMcpError):
-                pkg2.save()
+            pkg2.save()
         except PermissionError:
             pytest.fail(
-                "Slot rotation raised raw PermissionError instead of "
-                "typed WordMcpError when the backup file was held open"
+                "Slot rotation raised raw PermissionError when the backup "
+                "file was held open"
             )
         finally:
             hold_event.set()
@@ -312,3 +315,7 @@ class TestFinding4_SlotRotationPermError:
                 held_file.close()
             except Exception:
                 pass
+        assert "Version 2." in " ".join(p.text for p in Document(str(doc_path)).paragraphs)
+        assert "could not be updated" in (pkg2.last_backup_warning or "")
+        assert prev.read_bytes() == prev_before
+        assert not [n for n in os.listdir(d) if n.startswith(".slot-")]

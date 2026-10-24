@@ -1,4 +1,4 @@
-"""Render the MIGRATION_V2.md rename table from src/word_mcp/data/v1_to_v2.json.
+"""Render the MIGRATION_V2.md rename table from migration/v1_to_v2.json.
 
 The table in docs/MIGRATION_V2.md between the BEGIN/END markers is
 GENERATED, never hand-written (a standing rule). Modes:
@@ -45,7 +45,7 @@ def _params(entry: dict) -> str:
 
 def render() -> str:
     data = json.loads(
-        (ROOT / "src" / "word_mcp" / "data" / "v1_to_v2.json").read_text(encoding="utf-8")
+        (ROOT / "migration" / "v1_to_v2.json").read_text(encoding="utf-8")
     )
     tools: dict[str, dict] = data["tools"]
 

@@ -132,8 +132,11 @@ def add_cross_reference(
     p, _, end = _find_anchor_span(pkg, after_anchor, occurrence)
     covered = _runmap.split_for_range(p, end - 1, end)
     ref = covered[-1]
+    space = _runmap.leading_space_run(p, end, ref)
     for el in reversed(_field_run(instr, placeholder="#")):
         ref.addnext(el)
+    if space is not None:
+        ref.addnext(space)  # "adjustments # through", not "adjustments#"
     pkg.mark_dirty()
     return {"cross_reference": to_bookmark, "kind": kind}
 
@@ -143,9 +146,10 @@ def add_caption(
     *,
     table_index: int | None = None,
     after_anchor: str | None = None,
+    image_index: int | None = None,
     label: str = "Table",
     text: str,
-    above: bool = True,
+    above: bool | None = None,
 ) -> dict:
     """Insert a numbered caption ('Table SEQ: text') above/below a table or at
     an anchor. Numbering uses a SEQ field, recomputed by Word."""
@@ -153,7 +157,8 @@ def add_caption(
         raise WordMcpError("label must be Table, Figure, or Equation")
     cap = etree.Element(qn("w:p"))
     ppr = etree.SubElement(cap, qn("w:pPr"))
-    etree.SubElement(ppr, qn("w:pStyle")).set(qn("w:val"), "Caption")
+    # the document's own caption style (a localized file names it otherwise)
+    etree.SubElement(ppr, qn("w:pStyle")).set(qn("w:val"), _ensure_caption_style(pkg))
     r = etree.SubElement(cap, qn("w:r"))
     t = etree.SubElement(r, qn("w:t"))
     t.text = f"{label} "
@@ -165,39 +170,66 @@ def add_caption(
     t2.text = f": {text}"
     t2.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
 
-    _ensure_caption_style(pkg)
-
     if table_index is not None:
-        tbl = None
-        for k, idx, el in body_items(pkg):
-            if k == "table" and idx == table_index:
-                tbl = el
-                break
+        # the number get_table gives the table (all the tables Word shows, in
+        # document order)
+        from .read import table_element, wrapped_tables
+
+        tbl = table_element(pkg, table_index)
         if tbl is None:
             raise TargetNotFound(f"no table with index {table_index}")
-        if above:
+        if tbl.getparent() is not pkg.body():
+            held = next((w for i, _el, w in wrapped_tables(pkg) if i == table_index), "a wrapper")
+            names = {"content_control": "a content control", "custom_xml": "custom XML markup",
+                     "alternate_content": "a compatibility (mc:AlternateContent) branch"}
+            raise WordMcpError(
+                f"table {table_index} is inside {names.get(held, held)}, and a caption "
+                "next to it would land inside that wrapper; give after_text with the "
+                "text of a paragraph beside it to caption it there instead")
+        if above is None or above:
             tbl.addprevious(cap)
         else:
             tbl.addnext(cap)
+    elif image_index is not None:
+        # a figure caption sits with its
+        # picture, below it unless above=True.
+        blips = list(pkg.root().iter(
+            "{http://schemas.openxmlformats.org/drawingml/2006/main}blip"))
+        if not 0 <= image_index < len(blips):
+            raise TargetNotFound(
+                f"no image with index {image_index} ({len(blips)} images; see "
+                "list_elements type='images')")
+        host = blips[image_index]
+        while host is not None and host.tag != qn("w:p"):
+            host = host.getparent()
+        if host is None:
+            raise WordMcpError("that image is not inside a paragraph")
+        if above:
+            host.addprevious(cap)
+        else:
+            host.addnext(cap)
     elif after_anchor is not None:
         p, _, _ = _find_anchor_span(pkg, after_anchor)
         p.addnext(cap)
     else:
-        raise WordMcpError("give table_index or after_anchor")
+        raise WordMcpError("give table_index, image_id or after_text")
     pkg.mark_dirty()
     return {"caption": f"{label}: {text}"}
 
 
-def _ensure_caption_style(pkg: DocxPackage) -> None:
+def _ensure_caption_style(pkg: DocxPackage) -> str:
+    """The document's caption style ID, defined first when it has none."""
+    from .styleident import own_or_new, style_id
+
+    sid, defined = own_or_new(pkg, "caption")
+    if defined:
+        return sid
     root = pkg.root("word/styles.xml")
-    have = {s.get(qn("w:styleId")) for s in root.findall(qn("w:style"))}
-    if "Caption" in have:
-        return
     s = etree.SubElement(root, qn("w:style"))
     s.set(qn("w:type"), "paragraph")
-    s.set(qn("w:styleId"), "Caption")
+    s.set(qn("w:styleId"), sid)
     etree.SubElement(s, qn("w:name")).set(qn("w:val"), "caption")
-    etree.SubElement(s, qn("w:basedOn")).set(qn("w:val"), "Normal")
+    etree.SubElement(s, qn("w:basedOn")).set(qn("w:val"), style_id(pkg, "normal"))
     ppr = etree.SubElement(s, qn("w:pPr"))
     spacing = etree.SubElement(ppr, qn("w:spacing"))
     spacing.set(qn("w:after"), "200")
@@ -206,6 +238,7 @@ def _ensure_caption_style(pkg: DocxPackage) -> None:
     etree.SubElement(rpr, qn("w:sz")).set(qn("w:val"), "18")
     etree.SubElement(rpr, qn("w:szCs")).set(qn("w:val"), "18")
     pkg.mark_dirty("word/styles.xml")
+    return sid
 
 
 def mark_index_entry(
@@ -365,28 +398,31 @@ def insert_index(
 
 
 def _ensure_index_styles(pkg: DocxPackage) -> None:
+    from .styleident import own_or_new, style_id
+
     root = pkg.root("word/styles.xml")
-    have = {s.get(qn("w:styleId")) for s in root.findall(qn("w:style"))}
+    normal = style_id(pkg, "normal")
     dirty = False
     for i in (1, 2):
-        sid = f"Index{i}"
-        if sid not in have:
+        sid, defined = own_or_new(pkg, f"index{i}")
+        if not defined:
             s = etree.SubElement(root, qn("w:style"))
             s.set(qn("w:type"), "paragraph")
             s.set(qn("w:styleId"), sid)
             etree.SubElement(s, qn("w:name")).set(qn("w:val"), f"index {i}")
-            etree.SubElement(s, qn("w:basedOn")).set(qn("w:val"), "Normal")
+            etree.SubElement(s, qn("w:basedOn")).set(qn("w:val"), normal)
             ppr = etree.SubElement(s, qn("w:pPr"))
             ind = etree.SubElement(ppr, qn("w:ind"))
             ind.set(qn("w:left"), str(220 * (i - 1)))
             ind.set(qn("w:hanging"), "220")
             dirty = True
-    if "IndexHeading" not in have:
+    sid, defined = own_or_new(pkg, "index_heading")
+    if not defined:
         s = etree.SubElement(root, qn("w:style"))
         s.set(qn("w:type"), "paragraph")
-        s.set(qn("w:styleId"), "IndexHeading"),
+        s.set(qn("w:styleId"), sid)
         etree.SubElement(s, qn("w:name")).set(qn("w:val"), "index heading")
-        etree.SubElement(s, qn("w:basedOn")).set(qn("w:val"), "Normal")
+        etree.SubElement(s, qn("w:basedOn")).set(qn("w:val"), normal)
         rpr = etree.SubElement(s, qn("w:rPr"))
         etree.SubElement(rpr, qn("w:b"))
         dirty = True
@@ -394,10 +430,71 @@ def _ensure_index_styles(pkg: DocxPackage) -> None:
         pkg.mark_dirty("word/styles.xml")
 
 
+#: link targets a reader's click must never run. Web and e-mail links
+#: are written; a local or network file only when the caller allows it, and
+#: never a program or script.
+_SAFE_SCHEMES = ("http", "https", "mailto")
+_RUNNABLE = (".exe", ".com", ".bat", ".cmd", ".scr", ".pif", ".msi", ".msp", ".ps1",
+             ".psm1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".hta", ".cpl",
+             ".lnk", ".jar", ".reg", ".inf", ".application", ".appref-ms", ".url",
+             # more types Windows runs or that run script
+             ".chm", ".hlp", ".scf", ".msc", ".sct", ".wsc", ".ws", ".vb", ".gadget",
+             ".library-ms", ".settingcontent-ms", ".searchconnector-ms", ".search-ms",
+             ".diagcab", ".appx", ".appxbundle", ".msix", ".msixbundle", ".xbap",
+             ".ps1xml", ".ps2", ".ps2xml", ".psc1", ".psd1", ".mst", ".msh", ".msh1",
+             ".msh2", ".mshxml", ".shb", ".shs", ".ins", ".isp", ".job", ".website")
+
+
+def _named_file(path: str) -> str:
+    """The file a local path really names, the way Windows reads it:
+    a NUL ends the name, an NTFS stream suffix (":$DATA") is
+    not part of it, and trailing dots and spaces are dropped. 'run.bat.',
+    'run.bat%20' and 'run.bat::$DATA' all name run.bat."""
+    name = path.replace("\\", "/").rsplit("/", 1)[-1]
+    name = name.split("\x00", 1)[0]
+    if ":" in name:
+        name = name.split(":", 1)[0]
+    return name.rstrip(". ").lower()
+
+
+def check_link_url(url: str, *, allow_local_file: bool = False) -> None:
+    """One URL policy for hyperlinks, matching insert_field's refusal of
+    codes that link out or execute."""
+    import re as _re
+    from urllib.parse import unquote, urlsplit
+
+    if not isinstance(url, str) or not url.strip():
+        raise WordMcpError("url must be a non-empty link")
+    u = url.strip()
+    scheme = urlsplit(u).scheme.lower()
+    local = (scheme == "file" or u.startswith("\\\\")
+             or bool(_re.match(r"^[A-Za-z]:[\\/]", u)))
+    if scheme in _SAFE_SCHEMES and not local:
+        return
+    path = unquote(urlsplit(u).path if scheme else u).lower().rstrip("/\\")
+    if local:
+        named = _named_file(path)
+        if any(named.endswith(ext) for ext in _RUNNABLE):
+            raise WordMcpError(
+                "this link points at a program or script, which a reader's click "
+                "would run; it is refused. Link to a web page or a document instead.")
+        if allow_local_file:
+            return
+        raise WordMcpError(
+            "this link points at a file on a disk or network share; pass "
+            "allow_local_file=true to write it (programs and scripts are refused "
+            "either way). Web (http, https) and e-mail (mailto) links need nothing.")
+    raise WordMcpError(
+        f"links with the {scheme or 'given'} scheme are refused; use an http, https "
+        "or mailto link (or a file with allow_local_file=true)")
+
+
 def add_hyperlink(
-    pkg: DocxPackage, *, anchor_text: str, url: str, occurrence: int = 1
+    pkg: DocxPackage, *, anchor_text: str, url: str, occurrence: int = 1,
+    allow_local_file: bool = False,
 ) -> dict:
     """Turn `anchor_text` into an external hyperlink."""
+    check_link_url(url, allow_local_file=allow_local_file)
     p, start, end = _find_anchor_span(pkg, anchor_text, occurrence)
     runs = _runmap.split_for_range(p, start, end)
     for run in runs:
@@ -423,6 +520,7 @@ def add_hyperlink(
     link = etree.Element(qn("w:hyperlink"))
     link.set(qn("r:id"), f"rId{n}")
     runs[0].addprevious(link)
+    link_style = _ensure_hyperlink_style(pkg)
     for run in runs:
         link.append(run)  # moves the runs inside the wrapper
         rpr = run.find(qn("w:rPr"))
@@ -431,9 +529,8 @@ def add_hyperlink(
             run.insert(0, rpr)
         if rpr.find(qn("w:rStyle")) is None:
             st = etree.Element(qn("w:rStyle"))
-            st.set(qn("w:val"), "Hyperlink")
+            st.set(qn("w:val"), link_style)
             rpr.insert(0, st)
-    _ensure_hyperlink_style(pkg)
     pkg.mark_dirty()
     return {"hyperlink": url, "text": anchor_text}
 
@@ -577,27 +674,33 @@ def list_fields(pkg: DocxPackage) -> dict:
     return {"fields": out, "total": len(out), "parts_scanned": parts_scanned}
 
 
-def _ensure_hyperlink_style(pkg: DocxPackage) -> None:
+def _ensure_hyperlink_style(pkg: DocxPackage) -> str:
+    """The document's Hyperlink character style ID, defined first when it
+    has none."""
+    from .styleident import own_or_new, style_id
+
+    sid, defined = own_or_new(pkg, "hyperlink")
+    if defined:
+        return sid
     root = pkg.root("word/styles.xml")
-    have = {s.get(qn("w:styleId")) for s in root.findall(qn("w:style"))}
-    if "Hyperlink" in have:
-        return
     s = etree.SubElement(root, qn("w:style"))
     s.set(qn("w:type"), "character")
-    s.set(qn("w:styleId"), "Hyperlink")
+    s.set(qn("w:styleId"), sid)
     etree.SubElement(s, qn("w:name")).set(qn("w:val"), "Hyperlink")
-    etree.SubElement(s, qn("w:basedOn")).set(qn("w:val"), "DefaultParagraphFont")
+    etree.SubElement(s, qn("w:basedOn")).set(qn("w:val"),
+                                             style_id(pkg, "default_paragraph_font"))
     rpr = etree.SubElement(s, qn("w:rPr"))
     color = etree.SubElement(rpr, qn("w:color"))
     color.set(qn("w:val"), "0563C1")
     color.set(qn("w:themeColor"), "hyperlink")
     etree.SubElement(rpr, qn("w:u")).set(qn("w:val"), "single")
     pkg.mark_dirty("word/styles.xml")
+    return sid
 
 
 # ----------------------------------------------------------- delete (v2 ops)
 #
-# v1 had no bookmark or hyperlink deletion path (gaps that the
+# v1 had no bookmark or hyperlink deletion path (parity gaps the
 # delete_element multiplex closes). Additive: nothing above
 # this line changed.
 
@@ -620,7 +723,7 @@ def delete_bookmark(pkg: DocxPackage, name: str) -> dict:
     ]
     if not starts:
         raise TargetNotFound(
-            f"bookmark {name!r} not found (see list_bookmarks)"
+            f"bookmark {name!r} not found (see list_elements type='bookmarks')"
         )
     ids = {b.get(qn("w:id")) for b in starts}
     for b in starts:
@@ -706,13 +809,15 @@ def delete_hyperlink(
             "hyperlink(s) matched"
         )
     link, text, href, rid = candidates[pick - 1]
+    from .styleident import is_builtin
+
     moved = 0
     for child in list(link):
         if child.tag == qn("w:r"):
             rpr = child.find(qn("w:rPr"))
             if rpr is not None:
                 st = rpr.find(qn("w:rStyle"))
-                if st is not None and st.get(qn("w:val")) == "Hyperlink":
+                if st is not None and is_builtin(pkg, st.get(qn("w:val")), "hyperlink"):
                     rpr.remove(st)
                 if len(rpr) == 0:
                     child.remove(rpr)

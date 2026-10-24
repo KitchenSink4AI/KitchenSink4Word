@@ -17,19 +17,19 @@ from __future__ import annotations
 import csv
 import io
 import json
-import posixpath
 import re
 import shutil
 from pathlib import Path
 
 from lxml import etree
 
+from ..core import deadline as _deadline
 from ..core.errors import (
     TargetNotFound,
     ValidationFailed,
     WordMcpError,
 )
-from ..core.package import DocxPackage, qn
+from ..core.package import DocxPackage, qn, rels_source, resolve_target
 from ..core.sandbox import check_path
 from . import media as _media
 from . import notes as _notes
@@ -155,6 +155,9 @@ def export_table(
         raise WordMcpError("format must be csv or json")
     if output_path:
         check_path(output_path, "export table output")
+        from ..core.safesave import refuse_protected_output
+        refuse_protected_output(output_path, pkg.path if hasattr(pkg, "path") else None,
+                                purpose="export the table")
     out = Path(output_path) if output_path else None
     if out is not None and out.exists():
         raise WordMcpError(
@@ -184,6 +187,7 @@ def export_table(
         if out is None:
             result["csv"] = payload
         else:
+            _deadline.commit_or_raise("the export")  # point of no return
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_text(payload, encoding="utf-8", newline="")
             result["output_path"] = str(out)
@@ -194,6 +198,7 @@ def export_table(
         if out is None:
             result["data"] = grid
         else:
+            _deadline.commit_or_raise("the export")  # point of no return
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_text(
                 json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -347,10 +352,15 @@ def _rels_base(rels_part: str) -> str:
     return head.rstrip("/")
 
 
-def _resolve_rel_target(rels_part: str, target: str) -> str:
-    if target.startswith("/"):
-        return target.lstrip("/")
-    return posixpath.normpath(posixpath.join(_rels_base(rels_part), target))
+def _resolve_rel_target(pkg: DocxPackage, rels_part: str, target: str) -> str:
+    """The part a Target in `rels_part` names: the package's own name for
+    it, else the resolved name (core.package.resolve_target)."""
+    name = resolve_target(rels_source(rels_part) or "", target)
+    return pkg.find_part(name) or name
+
+
+def _is_media(name: str) -> bool:
+    return name.lower().startswith("word/media/")
 
 
 def _body_position_of(pkg: DocxPackage, el: etree._Element) -> dict:
@@ -409,7 +419,7 @@ def extract_images(
                 }
             )
             continue
-        part = _resolve_rel_target("word/_rels/document.xml.rels", target)
+        part = _resolve_rel_target(pkg, "word/_rels/document.xml.rels", target)
         body_targets.add(part)
         entries.append(
             {
@@ -428,8 +438,8 @@ def extract_images(
         for rel in pkg.root(name):
             if rel.get("TargetMode") == "External":
                 continue
-            resolved = _resolve_rel_target(name, rel.get("Target", ""))
-            if resolved.startswith("word/media/"):
+            resolved = _resolve_rel_target(pkg, name, rel.get("Target", ""))
+            if _is_media(resolved):
                 base_dir = _rels_base(name)
                 source_part = name.rsplit("_rels/", 1)[1][: -len(".rels")]
                 referenced_by.setdefault(resolved, []).append(
@@ -437,7 +447,7 @@ def extract_images(
                 )
     next_index = len(listed)
     for part in pkg.part_names():
-        if not part.startswith("word/media/") or part in body_targets:
+        if not _is_media(part) or part in body_targets:
             continue
         sources = referenced_by.get(part)
         entries.append(
@@ -479,6 +489,7 @@ def extract_images(
     if not planned:
         raise TargetNotFound("document contains no image parts")
 
+    _deadline.commit_or_raise("the image export")  # point of no return
     out_dir.mkdir(parents=True, exist_ok=True)
     for _entry, dest, data in planned:
         dest.write_bytes(data)
@@ -541,11 +552,11 @@ def _prune_unused_images(pkg: DocxPackage) -> list[str]:
         for rel in pkg.root(name):
             if rel.get("TargetMode") == "External":
                 continue
-            referenced.add(_resolve_rel_target(name, rel.get("Target", "")))
+            referenced.add(_resolve_rel_target(pkg, name, rel.get("Target", "")))
     removed = [
         name
         for name in pkg.part_names()
-        if name.startswith("word/media/") and name not in referenced
+        if _is_media(name) and name not in referenced
     ]
     for name in removed:
         _remove_part(pkg, name)
@@ -565,6 +576,167 @@ def _block_has_content(pkg: DocxPackage, children: list) -> bool:
             if child.find(f".//{qn('w:pict')}") is not None:
                 return True
     return False
+
+
+# ------------------------------------------------ split pieces, page flow
+
+
+def _section_spans(children) -> list[tuple[int, int]]:
+    """(first position, last position) of each source section, in order."""
+    spans, start = [], 0
+    for pos, child in enumerate(children):
+        if etree.QName(child).localname == "p" and \
+                child.find(f"{qn('w:pPr')}/{qn('w:sectPr')}") is not None:
+            spans.append((start, pos))
+            start = pos + 1
+    spans.append((start, len(children)))
+    return spans
+
+
+def _pbb_styles(pkg: DocxPackage) -> set[str]:
+    """Paragraph styles that start a new page (pageBreakBefore, basedOn
+    followed)."""
+    if not pkg.has_part("word/styles.xml"):
+        return set()
+    styles = {s.get(qn("w:styleId")): s for s in pkg.root("word/styles.xml").findall(qn("w:style"))}
+
+    def pbb(sid, seen=()):
+        st = styles.get(sid)
+        if st is None or sid in seen:
+            return False
+        el = st.find(f"{qn('w:pPr')}/{qn('w:pageBreakBefore')}")
+        if el is not None:
+            return el.get(qn("w:val"), "true").lower() not in ("0", "false", "off")
+        based = st.find(qn("w:basedOn"))
+        return based is not None and pbb(based.get(qn("w:val")), (*seen, sid))
+
+    return {sid for sid in styles if pbb(sid)}
+
+
+def _starts_new_page(children, pos: int, pbb_styles: set[str]) -> str | None:
+    """Why the block at pos begins a new page in the source: 'leading' (its
+    paragraph opens with a page break), 'style' (page break before), or
+    'trailing' (the block before it ends with a page break); else None."""
+    from .pageflow import strip_leading_page_breaks, strip_trailing_page_breaks
+    import copy as _cp
+
+    p = children[pos]
+    if etree.QName(p).localname == "p":
+        if strip_leading_page_breaks(_cp.deepcopy(p)):
+            return "leading"
+        own = p.find(f"{qn('w:pPr')}/{qn('w:pageBreakBefore')}")
+        if own is not None:
+            if own.get(qn("w:val"), "true").lower() not in ("0", "false", "off"):
+                return "style"
+        else:
+            ps = p.find(f"{qn('w:pPr')}/{qn('w:pStyle')}")
+            if ps is not None and ps.get(qn("w:val")) in pbb_styles:
+                return "style"
+    if pos > 0 and etree.QName(children[pos - 1]).localname == "p" and \
+            strip_trailing_page_breaks(_cp.deepcopy(children[pos - 1])):
+        return "trailing"
+    return None
+
+
+def _first_section_props(obody):
+    for p in obody.findall(qn("w:p")):
+        sp = p.find(f"{qn('w:pPr')}/{qn('w:sectPr')}")
+        if sp is not None:
+            return sp
+    return obody.find(qn("w:sectPr"))
+
+
+def _content_blocks(obody) -> list:
+    return [c for c in obody if etree.QName(c).localname in ("p", "tbl", "sdt")]
+
+
+def _governing_sections(children):
+    """position -> a copy of the sectPr governing that body position, with
+    the header/footer references it shows filled in from earlier sections
+    (Word's inheritance), or None when the body has no sectPr at all."""
+    import copy as _cp
+
+    refs_tags = (qn("w:headerReference"), qn("w:footerReference"))
+    ordered = []  # (last position governed, sectPr element)
+    for pos, child in enumerate(children):
+        sp = child.find(f"{qn('w:pPr')}/{qn('w:sectPr')}") if \
+            etree.QName(child).localname == "p" else None
+        if sp is not None:
+            ordered.append((pos, sp))
+    final = next((c for c in children if c.tag == qn("w:sectPr")), None)
+    if final is not None:
+        ordered.append((len(children), final))
+    effective = []
+    inherited: dict[tuple[str, str], etree._Element] = {}
+    for end, sp in ordered:
+        own = {(r.tag, r.get(qn("w:type"), "default")): r for r in sp if r.tag in refs_tags}
+        inherited = {**inherited, **own}
+        effective.append((end, sp, dict(inherited)))
+
+    def governing(pos: int):
+        for end, sp, refs in effective:
+            if pos <= end:
+                out = _cp.deepcopy(sp)
+                for r in [r for r in out if r.tag in refs_tags]:
+                    out.remove(r)
+                for i, ((tag, _type), ref) in enumerate(sorted(refs.items())):
+                    out.insert(i, _cp.deepcopy(ref))
+                return out
+        return None
+
+    return governing
+
+
+def _piece_flow(obody, starts: list[dict], index: int) -> dict:
+    """Make one split part start, end and number the way its
+    text did in the source, standalone and when merged back.
+
+    * A part whose last paragraph closed a source section used to carry that
+      section twice (on the paragraph and as the document's own), leaving an
+      empty section at its end: the paragraph's copy goes.
+    * A part that begins in the MIDDLE of a source section (a chapter after
+      the first in a one-section body) continues that section: its first
+      section continues the page numbers instead of restarting them, uses
+      the section's ordinary header and footer on its first page, and
+      starts on a new page only when the source did there. A page break
+      that made the source start a new page there (at the start of this
+      part, or at the end of the one before) moves into that section start,
+      so neither the part nor a merge gets a blank page.
+    Returns what the result reports for the part."""
+    out: dict = {}
+    blocks = _content_blocks(obody)
+    if blocks and etree.QName(blocks[-1]).localname == "p":
+        own = blocks[-1].find(f"{qn('w:pPr')}/{qn('w:sectPr')}")
+        if own is not None:
+            own.getparent().remove(own)
+    me = starts[index]
+    if me["continues"]:
+        sp = _first_section_props(obody)
+        if sp is not None:
+            pg = sp.find(qn("w:pgNumType"))
+            if pg is not None and pg.get(qn("w:start")) is not None:
+                del pg.attrib[qn("w:start")]
+            title = sp.find(qn("w:titlePg"))
+            if title is not None:
+                sp.remove(title)
+            from .pageflow import set_section_start
+
+            set_section_start(sp, "nextPage" if me["new_page"] else "continuous")
+            out["continues_page_numbers"] = True
+        if me["new_page"] == "leading" and blocks and etree.QName(blocks[0]).localname == "p":
+            from .pageflow import strip_leading_page_breaks
+
+            strip_leading_page_breaks(blocks[0])
+    nxt = starts[index + 1] if index + 1 < len(starts) else None
+    if nxt and nxt["continues"] and nxt["new_page"] == "trailing" and blocks:
+        from .pageflow import is_empty_paragraph, strip_trailing_page_breaks
+
+        last = _content_blocks(obody)[-1]
+        if etree.QName(last).localname == "p" and strip_trailing_page_breaks(last) and \
+                is_empty_paragraph(last) and len(_content_blocks(obody)) > 1 and \
+                last.find(f"{qn('w:pPr')}/{qn('w:sectPr')}") is None:
+            obody.remove(last)
+    return out
 
 
 def split_document(
@@ -656,12 +828,31 @@ def split_document(
             f"output files already exist: {existing}: refusing to "
             "overwrite; nothing was written"
         )
+    _deadline.commit_or_raise("the split")  # point of no return
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    # Each part ends in the section properties that
+    # governed its last block in the source, with every header and footer
+    # that section showed (a section without its own reference inherits the
+    # previous one's, which the final section of a long manuscript usually
+    # does). The parts used to end in the source's LAST section, whose
+    # empty reference list left every chapter without page numbers.
+    governing = _governing_sections(children)
+    # how each part begins, read from the source, so a part
+    # that starts in the middle of a source section can say so (see below).
+    spans = _section_spans(children)
+    pbb_styles = _pbb_styles(pkg)
+    firsts = [min(s["positions"]) for s in sections]
+    starts = []
+    for first in firsts:
+        span_start = next(a for a, b in spans if a <= first <= b)
+        starts.append({"continues": span_start < first,
+                       "new_page": _starts_new_page(children, first, pbb_styles)})
     written: list[Path] = []
     report_files: list[dict] = []
+    converted = None
     try:
-        for section, target in zip(sections, targets):
+        for index, (section, target) in enumerate(zip(sections, targets)):
             shutil.copyfile(src, target)
             written.append(target)
             opkg = DocxPackage(target)
@@ -673,10 +864,22 @@ def split_document(
                 if etree.QName(child).localname == "sectPr":
                     continue  # governing section properties stay
                 obody.remove(child)
+            last_pos = max(section["positions"]) if section["positions"] else None
+            if last_pos is not None:
+                final = obody.find(qn("w:sectPr"))
+                carried = governing(last_pos)
+                if final is not None and carried is not None:
+                    obody.replace(final, carried)
+            flow = _piece_flow(obody, starts, index)
             opkg.mark_dirty()
             purged = _notes.purge_orphans(opkg)["purged"]
             images_dropped = _prune_unused_images(opkg)
             opkg.save(do_backup=False)
+            # the parts are .docx documents whatever the source was.
+            converted = converted or opkg.last_conform
+            # A part written over an existing file by hand says what of that
+            # file's own permissions or streams it could not keep.
+            part_warning = " ".join(getattr(opkg, "last_identity_warnings", None) or [])
 
             # Round-trip validation: reopen and check note integrity.
             vpkg = DocxPackage(target)
@@ -695,6 +898,7 @@ def split_document(
             info = get_document_info(vpkg)
             report_files.append(
                 {
+                    **({"save_warning": part_warning} if part_warning else {}),
                     "file": str(target),
                     "heading": section["heading"] or "(front matter)",
                     "paragraphs": info["paragraphs"],
@@ -704,6 +908,7 @@ def split_document(
                     "images": info["images"],
                     "note_definitions_dropped": purged,
                     "image_parts_dropped": images_dropped,
+                    **flow,
                 }
             )
     except Exception:
@@ -711,10 +916,13 @@ def split_document(
             w.unlink(missing_ok=True)
         raise
 
-    return {
+    result = {
         "source": str(src),
         "output_dir": str(out_dir),
         "level": level,
         "sections": len(report_files),
         "files": report_files,
     }
+    if converted:
+        result.update(converted)
+    return result

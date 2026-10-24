@@ -37,7 +37,7 @@ _REF_HEADINGS = re.compile(
 )
 
 # "n.d." (no date) is a legal APA year; hangul surnames are legal authors —
-# both were invisible to the Latin-only patterns.
+# both were invisible to the Latin-only patterns (v1.5 adversarial F4).
 _YEAR = r"(?:(?:1[89]\d\d|20\d\d)[a-z]?|n\.d\.)"
 # one author token: a capitalized Latin word (accents included — Müller,
 # García, Łukasz; \w continues with any Unicode letter) OR a hangul word
@@ -60,8 +60,8 @@ _NARRATIVE = re.compile(
 # separated piece is the author field (Smith / Smith & Jones / Smith et
 # al. / Memorandum of conversation), normalized afterwards.
 _PAREN_CHUNK = re.compile(rf"^(.{{2,150}}?),\s*({_YEAR})")
-# Reference entries: Surname, I. (2026). | Carter, J. (1977a, July 21). |
-# National Archives. (2003). | 조선말 대사전. (1992).
+# Reference entries: Surname, I. (2026). | Barlow, J. (1977a, July 21). |
+# National Archives. (2003). | 가온말 대사전. (1992).
 # The author field is everything ahead of the first paren holding a year.
 _REF_YEAR = re.compile(rf"\(({_YEAR})\b[^)]*\)")
 # "Surname, A. B." — the personal-name pattern, which is what makes a
@@ -150,13 +150,28 @@ def check_citation_parity(pkg: DocxPackage) -> dict:
     ]
     ref_end = min(next_headings) if next_headings else None
 
+    # paragraphs inside a body-level content control (a TOC, a
+    # bibliography block) carry no body index. They are not reference-list
+    # entries by position; a TOC's lines are not citations either.
+    from .styleident import identity
+
+    ident = identity(pkg)
+    toc_keys = {f"toc{i}" for i in range(1, 10)} | {"toc_heading", "table_of_figures"}
+
+    def _is_toc(p) -> bool:
+        # by name too: a localized file calls toc 1 "Verzeichnis1" or "TM1"
+        return (str(p.get("style") or "").upper().startswith("TOC")
+                or ident.key_of(p.get("style")) in toc_keys)
+
     body_text = "\n".join(
-        p["text"] for p in paras if p["index"] < ref_start
+        p["text"] for p in paras
+        if (p["index"] is not None and p["index"] < ref_start)
+        or (p["index"] is None and not _is_toc(p))
     )
     ref_paras = [
         p["text"]
         for p in paras
-        if p["index"] > ref_start
+        if p["index"] is not None and p["index"] > ref_start
         and (ref_end is None or p["index"] < ref_end)
         and p["text"].strip()
     ]
@@ -252,7 +267,7 @@ def check_citation_parity(pkg: DocxPackage) -> dict:
     }
     if missing_unparsed:
         # A citation the heuristic could not resolve is UNCHECKED, not
-        # clean, so the check must not pass on it (round-4 MAJOR-1).
+        # clean, so the check must not pass on it.
         out["missing_references_unparsed_reason"] = (
             "author not resolved; these citations were not checked against "
             "the reference list"

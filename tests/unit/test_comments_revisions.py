@@ -1,18 +1,18 @@
 """Comment authoring and revision accept/reject on the tracked_changes.docx
-fixture (126 revisions by one reviewer) and threaded_comments.docx
+fixture (126 revisions by one author) and threaded_comments.docx
 (33 comments, threaded).
 """
 
 import shutil
-from pathlib import Path
 
 import pytest
 from docx import Document
 
 from word_mcp.core.package import DocxPackage
 from word_mcp.ops import comments as cm, read, revisions as rv
+from make_corpus import corpus_dir
 
-CORPUS = Path(__file__).resolve().parents[1] / "corpus"
+CORPUS = corpus_dir()  # this session's synthetic corpus (tests/make_corpus.py)
 
 
 @pytest.fixture

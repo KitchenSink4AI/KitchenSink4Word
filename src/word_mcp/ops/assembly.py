@@ -76,7 +76,7 @@ from ..core.errors import (
     ValidationFailed,
     WordMcpError,
 )
-from ..core.package import DocxPackage, qn
+from ..core.package import DocxPackage, part_key, qn, rels_source, resolve_target
 from . import lists as _lists
 from . import media as _media
 from . import notes as _notes
@@ -141,11 +141,11 @@ def _rels_part_for(part: str) -> str:
     return f"{folder}/_rels/{name}.rels"
 
 
-def _resolve_rel_target(rels_part: str, target: str) -> str:
-    if target.startswith("/"):
-        return target.lstrip("/")
-    base = rels_part.rsplit("_rels/", 1)[0].rstrip("/")
-    return posixpath.normpath(posixpath.join(base, target))
+def _resolve_rel_target(pkg: DocxPackage, rels_part: str, target: str) -> str:
+    """The part a Target in `rels_part` names: the package's own name for
+    it, else the resolved name (core.package.resolve_target)."""
+    name = resolve_target(rels_source(rels_part) or "", target)
+    return pkg.find_part(name) or name
 
 
 def _ensure_rels_part(pkg: DocxPackage, name: str) -> None:
@@ -180,7 +180,7 @@ def _free_part_name(pkg: DocxPackage, like: str) -> str:
     n = 1
     while True:
         cand = f"{folder}/{stem}{n}{ext}"
-        if not pkg.has_part(cand):
+        if pkg.find_part(cand) is None:  # free ignoring case
             return cand
         n += 1
 
@@ -189,9 +189,8 @@ def _content_type_of(src: DocxPackage, part: str) -> tuple[str, str] | None:
     """('override'|'default', content_type) for a source part, from its
     [Content_Types].xml."""
     ct_root = src.root("[Content_Types].xml")
-    part_name = "/" + part
     for o in ct_root.findall(f"{{{_CT_NS}}}Override"):
-        if o.get("PartName") == part_name:
+        if part_key(o.get("PartName") or "") == part_key(part):
             return "override", o.get("ContentType")
     ext = part.rsplit(".", 1)[1].lower() if "." in part.rsplit("/", 1)[1] else ""
     for d in ct_root.findall(f"{{{_CT_NS}}}Default"):
@@ -759,7 +758,7 @@ _ATTR_RPR: dict[str, dict[str, str]] = {
     "effect": {"val": "none"},
     "shd": {"val": "clear", "color": "auto", "fill": "auto"},
     "lang": {"val": "", "eastAsia": "", "bidi": ""},
-    # A visible box around text used to vanish in silence (round-2 review).
+    # A visible box around text used to vanish in silence.
     "bdr": {"val": "none", "sz": "", "space": "", "color": "auto",
             "frame": "", "shadow": ""},
     "fitText": {"val": "", "id": ""},
@@ -869,7 +868,9 @@ def _complex_signature(
     clone = copy.deepcopy(el)
     if themes is not None:
         _freeze_theme_colors([clone], themes[0], themes[1])
-    clone = etree.fromstring(etree.tostring(clone))
+    from ..core import xmlsafe
+
+    clone = xmlsafe.fromstring(etree.tostring(clone))
     etree.cleanup_namespaces(clone)
     return etree.tostring(clone, method="c14n").decode()
 
@@ -885,7 +886,7 @@ def _direct_props(
     given, theme references inside a complex property are resolved against
     this package's theme wherever the two disagree about the slot, so two
     byte-identical w:pBdr elements that the two themes paint different
-    colours no longer compare equal (round-3 review, m10). Slots the two
+    colours no longer compare equal. Slots the two
     themes agree on are left as live references, so an in-template merge
     still follows the merged document's theme.
     """
@@ -950,7 +951,8 @@ def _builtin(key: tuple[str, str], which: str) -> str:
 # Two packages can carry byte-identical <w:color w:val="4472C4"
 # w:themeColor="accent1"/> and still render different colours, because the
 # colour lives in word/theme/theme1.xml and the theme is never transplanted:
-# the carried text silently takes the TARGET's accent. Two chapters from two Word templates is the ordinary case.
+# the carried text silently takes the TARGET's accent.
+# Two chapters from two Word templates is the ordinary case.
 #
 # So the two colour schemes are compared slot by slot, and wherever carried
 # content references a slot that resolves differently, the SOURCE's resolved
@@ -1119,7 +1121,7 @@ class _ThemeColors:
         a dark-mode source and a light-mode target resolve text1 to
         opposite ends of the same colour scheme. Reported separately
         because the two colour schemes can be identical while the rendered
-        colour still changes (round-3 review, m11)."""
+        colour still changes."""
         if not self.defined or not other.defined:
             return []
         return sorted(
@@ -1132,7 +1134,7 @@ class _ThemeColors:
 # colour-bearing WordprocessingML element uses one or both of them, so a
 # descent keyed on these finds the ones no aspect table lists: the CT_Border
 # children of w:pBdr, w:tblBorders, w:tcBorders and w:pgBorders, and
-# w:background (round-3 review, m10).
+# w:background.
 _THEME_TRIOS = (
     ("themeColor", "themeTint", "themeShade"),
     ("themeFill", "themeFillTint", "themeFillShade"),
@@ -1190,7 +1192,7 @@ def _freeze_theme_colors(
     a themed bottom rule under a heading (w:pBdr/w:bottom), the borders of
     a carried table (w:tblBorders, w:tcBorders), page borders, and
     w:background. Those used to pass through untouched and silently
-    re-theme (round-3 review, m10).
+    re-theme.
     """
     if not src_theme.defined or not tgt_theme.defined:
         return 0
@@ -1231,7 +1233,8 @@ def _resolve_theme_ref(packed: str | None, theme: _ThemeColors) -> str | None:
 # A list paragraph's indent comes from numbering.xml (abstractNum -> lvl ->
 # pPr -> ind), NOT from its style, and a direct w:ind overrides it. An earlier version
 # resolved the style chain only, so it baked the style's indent onto list
-# paragraphs and pushed their bullets out into the left margin). Numbering is transplanted definition-for-
+# paragraphs and pushed their bullets out into the left margin.
+# Numbering is transplanted definition-for-
 # definition, so the layer resolves identically on both sides and its
 # properties never differ; resolving it is what keeps them out of the bake.
 
@@ -1409,7 +1412,9 @@ class _DefaultsBaker:
         cloned, so its own definition survives and its basedOn resolves the
         same way, recursively. An id with no source definition at all falls
         through to the target's style of that id, which is what the
-        reference will land on."""
+        reference will land on (the id fallback
+        used to fire for name-unmatched styles too, and reported
+        differences that did not exist)."""
         if not sid:
             return {}
         hit = self._tgt_chain.get((sid, which))
@@ -1653,7 +1658,9 @@ class _DefaultsBaker:
             existing = holder.find(qn(f"w:{elem}"))
             if existing is not None:
                 holder.remove(existing)
-            new = etree.fromstring(value.encode())
+            from ..core import xmlsafe
+
+            new = xmlsafe.fromstring(value)
             ref = _ordered_get_or_add(holder, elem, order)
             holder.replace(ref, new)
             return
@@ -1955,6 +1962,67 @@ def _open_source(pkg: DocxPackage, source_path: str) -> DocxPackage:
     return src
 
 
+def _retarget_instruction(text: str, name_map: dict[str, str]) -> str:
+    """A field instruction with every reference to a renamed bookmark
+    (REF, PAGEREF, NOTEREF and HYPERLINK \\l, in any case, as Word reads
+    field codes) pointed at its new name."""
+    for old, new in name_map.items():
+        pattern = (r"(?i)\b(REF|PAGEREF|NOTEREF|HYPERLINK\s+\\l)(\s+\"?)"
+                   + re.escape(old) + r"(?![\w])")
+        text = re.sub(pattern, lambda m, new=new: m.group(1) + m.group(2) + new, text)
+    return text
+
+
+def _retarget_field_codes(el: etree._Element, name_map: dict[str, str]) -> int:
+    """Point the carried fields' references at renamed bookmarks: a simple
+    field's w:instr, and a complex field's whole instruction, read across
+    every instrText run between its begin and its separator (an instruction
+    Word split over runs, "REF Sha" + "red", is one instruction). A changed
+    instruction is written back into its field's first instrText run and the
+    rest are emptied. Returns how many fields changed."""
+    changed = 0
+    for simple in el.iter(qn("w:fldSimple")):
+        instr = simple.get(qn("w:instr")) or ""
+        new = _retarget_instruction(instr, name_map)
+        if new != instr:
+            simple.set(qn("w:instr"), new)
+            changed += 1
+    stack: list[list[etree._Element]] = []  # instrText runs of each open field
+
+    def close(pieces: list[etree._Element]) -> int:
+        if not pieces:
+            return 0
+        whole = "".join(p.text or "" for p in pieces)
+        new = _retarget_instruction(whole, name_map)
+        if new == whole:
+            return 0
+        pieces[0].text = new
+        for extra in pieces[1:]:
+            extra.text = ""
+        return 1
+
+    collecting: list[bool] = []
+    for node in el.iter(qn("w:fldChar"), qn("w:instrText")):
+        if node.tag == qn("w:instrText"):
+            if stack and collecting[-1]:
+                stack[-1].append(node)
+            continue
+        kind = node.get(qn("w:fldCharType"))
+        if kind == "begin":
+            stack.append([])
+            collecting.append(True)
+        elif kind == "separate" and stack:
+            changed += close(stack[-1])
+            stack[-1] = []
+            collecting[-1] = False
+        elif kind == "end" and stack:
+            changed += close(stack.pop())
+            collecting.pop()
+    for pieces in stack:  # a field the carried content leaves open
+        changed += close(pieces)
+    return changed
+
+
 def insert_document(
     pkg: DocxPackage,
     source_path: str,
@@ -2052,9 +2120,11 @@ def copy_table(
     footnote/endnote definitions carried under new ids, bookmark ids
     remapped) scoped to the single table element.
 
-    table_index counts the source's top-level body tables in document order
-    (0-based; tables nested inside cells travel with their parent and are
-    not separately addressable). Positioning follows the insert_document
+    table_index is the number get_table and list_elements tables give the
+    source table: all the tables Word shows, in document order (0-based; one
+    inside a content control, custom XML markup or a compatibility branch
+    counts in its place, and is copied as a plain table; tables nested inside
+    cells travel with their parent and are not separately addressable). Positioning follows the insert_document
     contract exactly: exactly one of after_index (body ITEM index of the
     TARGET, paragraphs and tables counted together), after_anchor (exact
     whole-paragraph text match, ambiguity refuses with every match listed),
@@ -2065,18 +2135,20 @@ def copy_table(
     if not isinstance(table_index, int) or isinstance(table_index, bool):
         raise WordMcpError(f"table_index must be an integer, got {table_index!r}")
     src = _open_source(pkg, source_path)
-    tables = [el for el in _body_blocks(src) if _localname(el) == "tbl"]
-    if not tables:
+    from .read import list_tables, table_element
+
+    count = len(list_tables(src))
+    if not count:
         raise TargetNotFound(
-            f"source document has no top-level body tables: {source_path}"
+            f"source document has no tables: {source_path}"
         )
-    if not 0 <= table_index < len(tables):
+    tbl = table_element(src, table_index) if table_index >= 0 else None
+    if tbl is None:
         raise TargetNotFound(
             f"table_index {table_index} out of range: the source has "
-            f"{len(tables)} top-level body table(s) (valid indices "
-            f"0-{len(tables) - 1})"
+            f"{count} table(s) (valid indices 0-{count - 1}; "
+            "get_table and list_elements tables number them the same way)"
         )
-    tbl = tables[table_index]
     rows = len(tbl.findall(qn("w:tr")))
     grid = tbl.find(qn("w:tblGrid"))
     cols = len(grid.findall(qn("w:gridCol"))) if grid is not None else None
@@ -2108,14 +2180,14 @@ def _transplant(
     before_first: bool = False,
 ) -> dict:
     """Shared reconciliation-and-insert pipeline over already-deep-copied
-    source elements. The first pass only scans (any refusal leaves the target
-    untouched); the second pass mutates the in-memory target, which is saved only by
+    source elements. Phase A only scans (any refusal leaves the target
+    untouched); phase B mutates the in-memory target, which is saved only by
     the caller."""
     pos_mode, ref_el, start_item = _resolve_position(
         pkg, after_index, after_anchor, at_end, before_first
     )
 
-    # ---- pass 1: prepare and SCAN (no target mutation on refusal)
+    # ---- phase A: prepare and SCAN (no target mutation on refusal)
 
     # Mid-content section breaks: strip BEFORE the relationship scan so their
     # header/footer references never enter the transplant set.
@@ -2215,7 +2287,7 @@ def _transplant(
             external = rel.get("TargetMode") == "External"
             if not external:
                 target_part = _resolve_rel_target(
-                    _STORY_PARTS[story][1], rel.get("Target", "")
+                    src, _STORY_PARTS[story][1], rel.get("Target", "")
                 )
                 if rtype == _REL_IMAGE or rtype in _SUBTREE_REL_TYPES:
                     if not src.has_part(target_part):
@@ -2240,7 +2312,7 @@ def _transplant(
     # Pre-existing target note problems (never blamed on this insertion).
     pre_notes = _notes.validate_notes(pkg)
 
-    # ---- pass 2: mutate the in-memory target (saved only by the caller,
+    # ---- phase B: mutate the in-memory target (saved only by the caller,
     # so any exception below still leaves the file untouched)
 
     # B0. Formatting mode: strip direct formatting from the carried COPIES
@@ -2378,8 +2450,9 @@ def _transplant(
             else ""
         )
         n = 1
-        while pkg.has_part(f"word/media/image{n}{ext}") or any(
-            name.startswith(f"word/media/image{n}.")
+        # free ignoring case: part names compare that way in a package
+        while pkg.find_part(f"word/media/image{n}{ext}") is not None or any(
+            name.lower().startswith(f"word/media/image{n}.")
             for name in pkg.part_names()
         ):
             n += 1
@@ -2395,7 +2468,8 @@ def _transplant(
         internal rIds valid by rewriting only relationship Targets."""
         if src_part in subtree_memo:
             return subtree_memo[src_part]
-        new_part = _free_part_name(pkg, src_part)
+        # in the target's word/ folder, whatever folder the source keeps it in
+        new_part = _free_part_name(pkg, "word/" + src_part.split("/", 1)[-1])
         pkg.set_raw_part(new_part, b"")  # reserve the name before recursing
         subtree_memo[src_part] = new_part
         src_rels_name = _rels_part_for(src_part)
@@ -2405,7 +2479,7 @@ def _transplant(
                 if rel.get("TargetMode") == "External":
                     continue
                 child_src = _resolve_rel_target(
-                    src_rels_name, rel.get("Target", "")
+                    src, src_rels_name, rel.get("Target", "")
                 )
                 if not src.has_part(child_src):
                     raise UnsupportedStructure(
@@ -2448,11 +2522,11 @@ def _transplant(
                     hyperlinks_carried += 1
             else:
                 src_part = _resolve_rel_target(
-                    _STORY_PARTS[story][1], rel.get("Target", "")
+                    src, _STORY_PARTS[story][1], rel.get("Target", "")
                 )
                 if rtype == _REL_IMAGE:
                     new_part = _copy_media(src_part)
-                else:  # chart / chartEx (pass 1 allowed nothing else)
+                else:  # chart / chartEx (phase A allowed nothing else)
                     new_part = _copy_subtree(src_part)
                     chart_parts.add(src_part)
                 # Both document.xml and the notes parts live in word/, so the
@@ -2519,19 +2593,7 @@ def _transplant(
                 if anchor in name_map:
                     link.set(qn("w:anchor"), name_map[anchor])
                     refs_retargeted += 1
-            for instr in el.iter(qn("w:instrText")):
-                text = instr.text or ""
-                for old, new in name_map.items():
-                    pattern = (
-                        r"\b(REF|PAGEREF|NOTEREF|HYPERLINK\s+\\l)(\s+\"?)"
-                        + re.escape(old)
-                        + r"\b"
-                    )
-                    new_text = re.sub(pattern, r"\g<1>\g<2>" + new, text)
-                    if new_text != text:
-                        text = new_text
-                        refs_retargeted += 1
-                instr.text = text
+            refs_retargeted += _retarget_field_codes(el, name_map)
 
     # B6. docPr ids unique across the whole document (body + notes).
     max_docpr = 0
@@ -2579,7 +2641,7 @@ def _transplant(
                 )
             if rel.get("TargetMode") != "External":
                 resolved = _resolve_rel_target(
-                    rels_name, rel.get("Target", "")
+                    pkg, rels_name, rel.get("Target", "")
                 )
                 if not pkg.has_part(resolved):
                     raise ValidationFailed(

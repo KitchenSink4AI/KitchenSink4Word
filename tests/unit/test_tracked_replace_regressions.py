@@ -1,7 +1,6 @@
-"""Regressions for tracked-replace findings from stress testing."""
+"""Regressions for the v1.2 stress findings (1H/4M/3L, all fixed)."""
 
 import shutil
-from pathlib import Path
 
 import pytest
 from docx import Document
@@ -9,8 +8,9 @@ from docx import Document
 from word_mcp.core.errors import TargetNotFound
 from word_mcp.core.package import DocxPackage
 from word_mcp.ops import read, tables as tb, text as tx, toc
+from make_corpus import corpus_dir
 
-CORPUS = Path(__file__).resolve().parents[1] / "corpus"
+CORPUS = corpus_dir()  # this session's synthetic corpus (tests/make_corpus.py)
 
 
 @pytest.fixture
@@ -29,7 +29,7 @@ def test_tracked_replace_on_real_chapter_with_page_breaks(tables_doc):
     pkg = DocxPackage(tables_doc)
     result = tx.search_and_replace(
         pkg,
-        [{"find": "roadmap", "replace": "coalition"}],
+        [{"find": "roadmap", "replace": "keystone"}],
         track=True,
         author="Fix Verifier",
     )

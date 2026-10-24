@@ -11,8 +11,9 @@ from docx import Document
 from word_mcp.core.errors import TargetNotFound, WordMcpError
 from word_mcp.core.package import DocxPackage, qn
 from word_mcp.ops import furniture as f, media, read, toc
+from make_corpus import corpus_dir
 
-CORPUS = Path(__file__).resolve().parents[1] / "corpus"
+CORPUS = corpus_dir()  # this session's synthetic corpus (tests/make_corpus.py)
 
 
 def make_png(path: Path, w=80, h=40, rgb=(200, 30, 30)):
@@ -61,8 +62,8 @@ def images_doc(tmp_path):
 
 
 def test_real_word_toc_detected_and_deletable(long_doc):
-    """ch1-3 carries a genuine Word-created TOC: detect it, read its cached
-    entries, delete it cleanly."""
+    """long_report carries a Word-style TOC with cached entries: detect it,
+    read its cached entries, delete it cleanly."""
     pkg = DocxPackage(long_doc)
     info = toc.read_toc(pkg)
     assert info["present"]

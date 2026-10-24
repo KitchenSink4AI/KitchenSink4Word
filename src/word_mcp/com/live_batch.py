@@ -9,7 +9,7 @@ then executes the ops in order against the open document, remapping
 paragraph indices as inserts and deletes shift them.
 
 Live-route limits, stated honestly rather than approximated:
-- Anchors resolve against the last SAVED state (the caveat: unsaved
+- Anchors resolve against the last SAVED state (unsaved
   changes in Word are invisible to the resolver). The replace op verifies
   the matched text against Word's own range before writing; every other
   index-addressed op runs the snapshot staleness guard (live_ops
@@ -18,7 +18,7 @@ Live-route limits, stated honestly rather than approximated:
 - Markdown lists and pipe tables in insert ops are file-mode only; the
   batch refuses up front with the close-the-file hint.
 
-Atomicity (partial COM writes must not leak
+Atomicity (partial COM writes used to leak
 through refused batches): ALL validation now completes before ANY COM
 write. Three layers, all inside the one serialized live session:
 1. _preflight_conflicts: pure-Python simulation of the batch's index
@@ -342,6 +342,13 @@ def _preflight_live(session, specs: list[dict],
                     "tracked revisions; accept or reject them first. "
                     "Nothing was applied."
                 )
+            # what the closed route refuses (a content control, a text box,
+            # a simple field, an equation) refuses here before any write
+            refusal = _lo._closed_route_refusal(paras, spec["index"])
+            if refusal:
+                raise UnsupportedStructure(
+                    f"edit {i} (set_text): {refusal} Nothing was applied."
+                )
         elif op == "set_style":
             check_index(spec["index"], i, op)
             style = spec["style"]
@@ -406,7 +413,7 @@ def apply_edits_live(
     specs = [_live_spec(e, p, i) for i, (e, p) in enumerate(zip(edits, plans))]
 
     def body(session):
-        # ALL validation before ANY COM write:
+        # ALL validation before ANY COM write (stress report bug 2):
         _preflight_conflicts(specs, n_paras)
         _preflight_live(session, specs, snap_texts)
         # snapshot index -> current index (None = deleted by this batch)

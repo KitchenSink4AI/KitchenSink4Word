@@ -1,0 +1,12 @@
+{
+  "key_id": "fixture-key",
+  "payload": {
+    "schema": 1,
+    "product": "kitchensink4word-business",
+    "license_id": "FIXTURE-0001",
+    "licensee": "Fixture Holdings Ltd",
+    "issued_on": "2026-01-15",
+    "updates_through": "2027-01-15"
+  },
+  "signature": "AG69jxOdY4dPhAaSN2X6WhbvpMRTbwa1un0ng+KccvlOgUlZEmFMf4O6jwI5viEA7I0ITm4LbBZeG33zSIlwCw=="
+}

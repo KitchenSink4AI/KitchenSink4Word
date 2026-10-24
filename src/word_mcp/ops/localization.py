@@ -1,12 +1,17 @@
 """International language support: localized built-in style names + CJK-aware
 word counting.
 
-Word's built-in style IDs (``Heading1``, ``TOC1``, ``Caption`` ...) are the
-same in every language version — only the DISPLAY names localize ("Heading 1"
-becomes 제목 1 on a Korean install, Überschrift 1 on a German one). Any code
-that matches styles by display name (COM ``Style.NameLocal``, or the w:name
-element in styles.xml) therefore misfires on non-English installs. This module
-holds the alias table and the matching helpers those sites route through.
+Word's DISPLAY names localize ("Heading 1" shows as 제목 1 on a Korean
+install, Überschrift 1 on a German one), so code that matches COM's
+``Style.NameLocal`` misfires on non-English installs. This module holds the
+alias table and the matching helpers those sites route through.
+
+In a SAVED FILE it is the other way round: Word keeps
+the canonical English name in w:name ("heading 1", "Normal") and derives the
+style ID from the localized display name ("berschrift1"; the digits "1" to
+"9" on East Asian installs). File reads therefore resolve built-in styles by
+w:name through styleident.py, never by the literal ID; a w:name that another
+program localized is matched through this table.
 
 Alias sources (verification status is marked per entry below; the formerly
 UNVERIFIED entries were researched and corrected in the v1.6 sweep):

@@ -192,8 +192,9 @@ def test_revision_analytics_two_authors(tmp_path):
     assert alice["date_range"]["first"] <= alice["date_range"]["last"]
 
     bob = ana["by_author"]["Bob"]
-    assert bob["words_added"] == 2
-    assert bob["words_removed"] == 2
+    # Only the word that changed is marked: "three" -> "four".
+    assert bob["words_added"] == 1
+    assert bob["words_removed"] == 1
     assert bob["by_section"] == {"Methods": 2}
 
     heavy = ana["heaviest_paragraphs"]

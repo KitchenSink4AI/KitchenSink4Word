@@ -16,8 +16,8 @@ body:
   - type: input
     id: tool
     attributes:
-      label: Which tool?
-      placeholder: "e.g. delete_columns, insert_citation, com_refresh_fields"
+      label: Which tool and operation?
+      placeholder: "e.g. word_structure modify_table_structure, word_references insert_citation, word_app com_refresh_fields"
     validations:
       required: true
   - type: textarea

@@ -15,6 +15,7 @@ for math content.
 
 from __future__ import annotations
 
+import copy
 import re
 
 from lxml import etree
@@ -35,6 +36,41 @@ _EQ_PARTS = ("word/document.xml", "word/footnotes.xml", "word/endnotes.xml")
 
 class EquationConversionError(WordMcpError):
     """LaTeX did not convert to valid OMML; the document was not modified."""
+
+
+#: The longest LaTeX one equation takes. A real
+#: equation, even a large matrix, is a few thousand characters; a longer
+#: input is refused before any work, so the server is never busy for minutes
+#: on one call.
+MAX_LATEX_CHARS = 20_000
+
+
+def check_latex_length(latex) -> None:
+    """Refuse LaTeX longer than MAX_LATEX_CHARS (LIMIT_EXCEEDED)."""
+    if isinstance(latex, str) and len(latex) > MAX_LATEX_CHARS:
+        from ..core.errors import SurfaceRefusal
+
+        raise SurfaceRefusal(
+            "LIMIT_EXCEEDED",
+            f"latex is {len(latex):,} characters. This server inserts at most "
+            f"{MAX_LATEX_CHARS:,} characters of LaTeX in one equation. The document was "
+            "not changed.",
+            details={"latex_chars": len(latex), "max_latex_chars": MAX_LATEX_CHARS},
+            hint=("Split it at a + or - or = sign into parts under the limit, start each later "
+                  "part with that sign instead of repeating the left side, insert each part "
+                  "with its own call, and tell the user it was split."))
+
+
+def note_split_part(latex: str, result: dict) -> dict:
+    """An equation long enough to be one part of a split, or one that starts
+    with + or = (a later part, as the split's hint asks), says the cap in its
+    result, so the reason for the split reaches the user too."""
+    if isinstance(result, dict) and isinstance(latex, str) and (
+            len(latex) >= MAX_LATEX_CHARS // 2 or latex.lstrip()[:1] in ("+", "=")):
+        result["limit"] = (f"One equation takes at most {MAX_LATEX_CHARS:,} characters of "
+                           "LaTeX. If this is part of a longer equation split to fit, tell the "
+                           "user it was split and why.")
+    return result
 
 
 def _rewrite_aligned(latex: str) -> str:
@@ -58,9 +94,10 @@ def _latex_to_omath(latex: str, *, display: bool) -> etree._Element:
     """
     if not latex or not latex.strip():
         raise WordMcpError("latex must be non-empty")
+    check_latex_length(latex)
     # File/system macros are meaningless inside a Word equation and were
-    # silently passing through as literal text.
-    # Refuse them by name. (No execution risk either way; this is honesty.)
+    # silently passing through as literal text (v1.5 adversarial F6) —
+    # refuse them by name. (No execution risk either way; this is honesty.)
     _banned = re.search(
         r"\\(input|include|write\d*|openout|openin|read|immediate|usepackage)\b",
         latex,
@@ -77,7 +114,9 @@ def _latex_to_omath(latex: str, *, display: bool) -> etree._Element:
 
         mathml = _l2m.convert(fixed, display="block" if display else "inline")
         omml = _m2o.convert(mathml)
-        wrapper = etree.fromstring(
+        from ..core import xmlsafe
+
+        wrapper = xmlsafe.fromstring(
             f'<wrap xmlns:m="{M_NS}">{omml}</wrap>'.encode("utf-8")
         )
     except Exception as exc:  # converters raise assorted types; all mean "bad input"
@@ -91,9 +130,11 @@ def _latex_to_omath(latex: str, *, display: bool) -> etree._Element:
             f"converter produced unexpected OMML root for {latex!r}; "
             "the document was not changed"
         )
-    omath = children[0]
-    wrapper.remove(omath)
-    return omath
+    # A copy, not wrapper.remove(): lxml re-homes the namespace of every
+    # node it moves out of the wrapper, which took time quadratic in the
+    # equation's size (13 s at 32,000 characters; the copy takes 0.05 s).
+    # The copy is a root of its own, so it declares xmlns:m itself.
+    return copy.deepcopy(children[0])
 
 
 def _find_anchor_span(pkg: DocxPackage, anchor_text: str, occurrence: int):
@@ -299,7 +340,7 @@ def delete_equation(pkg: DocxPackage, index: int) -> dict:
     if not 0 <= index < len(eqs):
         raise TargetNotFound(
             f"no equation with index {index}; the document has {len(eqs)} "
-            "(see list_equations)"
+            "(see list_elements type='equations')"
         )
     part, el, is_display = eqs[index]
     text = _approx_text(el)

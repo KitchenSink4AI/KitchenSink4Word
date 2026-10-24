@@ -1,7 +1,7 @@
-"""Formatting follow-ups after insert_document.
-
-srv.insert_document takes a location object; omitting location appends at
-the end. Ops-level calls and all other assertions are unchanged.
+"""Formatting follow-ups written against the v2 signature of insert_document
+(a location object; omitting location appends at the end, which is the v1
+at_end=True behaviour these tests used). Ops-level calls and all other
+assertions are untouched.
 """
 
 """Post-merge formatting follow-ups:
@@ -471,7 +471,7 @@ def test_copy_table_index_out_of_range(tmp_path):
 def test_copy_table_no_tables_in_source(tmp_path):
     src = _fresh(tmp_path, "empty_src.docx", ["No tables here"])
     pkg = DocxPackage(_fresh(tmp_path, "tgt.docx", ["T0"]))
-    with pytest.raises(TargetNotFound, match="no top-level body tables"):
+    with pytest.raises(TargetNotFound, match="source document has no tables"):
         asm.copy_table(pkg, str(src), 0, at_end=True)
 
 

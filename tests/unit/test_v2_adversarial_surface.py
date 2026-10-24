@@ -110,7 +110,7 @@ def test_delete_table_anchor_names_delete_element(tmp_path):
 
 
 def test_validate_top_level_is_passed_not_ok(tmp_path):
-    """F3: validate returned a domain ok:false for a failing battery; on
+    """validate returned a domain ok:false for a failing battery; on
     the wire that is indistinguishable from a failed call with no error
     object. The domain flag is now 'passed'."""
     doc = _build(tmp_path / "f3.docx")

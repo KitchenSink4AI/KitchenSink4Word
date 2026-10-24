@@ -1,8 +1,11 @@
-"""Regressions for a batch of adversarial findings.
-
-srv.validate(checks=["defined_terms"]) is the entry point for the
-defined-terms check; results are read from the findings list.
+"""Regressions for adversarial findings, driven through
+srv.validate(checks=["defined_terms"]) with the results/findings unwrap
+(formerly check_defined_terms). Calls to other tools (redact_text,
+add_bookmark, add_cross_reference, apply_style, setup_chapter_headers,
+com_import_pdf) keep their v1 names.
 """
+
+"""Regressions for adversarial findings."""
 
 import pytest
 
@@ -13,7 +16,7 @@ from word_mcp.core.package import DocxPackage
 from test_live_core import _word_available
 
 
-def test_redaction_counts_attribute_correctly(tmp_path):
+def test_b1_redaction_counts_attribute_correctly(tmp_path):
     """Body hits near a complex field must count under body, not
     field_results (dead lxml proxy ids used to misattribute them)."""
     path = tmp_path / "b1.docx"
@@ -23,7 +26,7 @@ def test_redaction_counts_attribute_correctly(tmp_path):
         [{"text": "secret alpha in plain body text."},
          {"text": "another paragraph with secret beta."}], backup=False,
     )
-    srv.insert_bookmark(str(path), name="anchor", anchor_text="plain body",
+    srv.insert_bookmark(str(path), name="anchor", at_text="plain body",
                      backup=False)
     srv.insert_cross_reference(
         str(path), to_bookmark="anchor",
@@ -37,7 +40,7 @@ def test_redaction_counts_attribute_correctly(tmp_path):
     assert counts.get("field_results", 0) == 0, counts
 
 
-def test_diagnose_malformed_document_not_ok(tmp_path):
+def test_b2_diagnose_malformed_document_not_ok(tmp_path):
     import zipfile
 
     path = tmp_path / "b2.docx"
@@ -56,7 +59,7 @@ def test_diagnose_malformed_document_not_ok(tmp_path):
     assert any(p["severity"] == "error" for p in r["problems"])
 
 
-def test_front_matter_spec_validation(tmp_path):
+def test_b3_b4_front_matter_spec_validation(tmp_path):
     path = tmp_path / "b3.docx"
     srv.create_document(str(path))
     srv.insert_paragraphs(str(path), [{"text": "Body"}],
@@ -79,14 +82,14 @@ def test_front_matter_spec_validation(tmp_path):
         )
 
 
-def test_pdf_magic_byte_refusal(tmp_path):
+def test_b6_pdf_magic_byte_refusal(tmp_path):
     fake = tmp_path / "fake.pdf"
     fake.write_text("this is not a pdf at all", encoding="utf-8")
     with pytest.raises(WordMcpError, match="not a PDF"):
         srv.com_import_pdf(str(fake))
 
 
-def test_shadowed_term_not_counted(tmp_path):
+def test_b7_shadowed_term_not_counted(tmp_path):
     path = tmp_path / "b7.docx"
     srv.create_document(str(path))
     srv.insert_paragraphs(
@@ -109,7 +112,7 @@ def test_shadowed_term_not_counted(tmp_path):
     assert "Agreement" not in ubd, r
 
 
-def test_chapter_headers_skip_front_matter_section(tmp_path):
+def test_b8_chapter_headers_skip_front_matter_section(tmp_path):
     if not _word_available():
         pytest.skip("indirectly builds on toc field write; still file-based")
     path = tmp_path / "b8.docx"

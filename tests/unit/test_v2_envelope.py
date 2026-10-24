@@ -1,40 +1,20 @@
-"""The refusal envelope and discoverability signpost.
+"""The ported refusal envelope and discoverability signpost.
 
-envelope.py is standalone (never imports server.py), so these tests exercise
-the machinery directly.
+envelope.py is standalone (never imports server.py), so these tests prove
+the machinery without the server.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 
 import pytest
 
-from word_mcp import envelope, packs
+from word_mcp import envelope
 from word_mcp.core import errors as err
 from word_mcp.core.safesave import MutationLockTimeout
 from word_mcp.core.sandbox import SandboxViolation
-
-
-class DummyTool:
-    def __init__(self):
-        self.description = "d" * 400
-        self.parameters = {"properties": {}}
-
-
-@pytest.fixture(autouse=True)
-def _clean_registry(monkeypatch):
-    monkeypatch.delenv("KS4W_MODE", raising=False)
-    monkeypatch.delenv("KS4W_PACK_POLICY", raising=False)
-    monkeypatch.delenv("KS4W_ALL_TOOLS", raising=False)
-    monkeypatch.delenv("KS4W_LOCK_TOOLS", raising=False)
-    saved_reg = {p: dict(t) for p, t in packs._REGISTRY.items()}
-    saved_en = dict(packs._ENABLED)
-    yield
-    packs._REGISTRY.clear()
-    packs._REGISTRY.update({p: dict(t) for p, t in saved_reg.items()})
-    packs._ENABLED.clear()
-    packs._ENABLED.update(saved_en)
 
 
 def test_all_mapped_codes_are_closed_vocabulary():
@@ -46,11 +26,11 @@ def test_all_mapped_codes_are_closed_vocabulary():
 
 def test_every_closed_code_has_a_hint_or_is_deliberate():
     """Hints exist for every code an exception can map to today;
-    STALE_ANCHOR and RANGE_OUT_OF_BOUNDS hints exist for the
-    resolver and view layers; BAD_PARAMS and CONFLICT carry their message."""
-    for code in envelope.CLOSED_CODES - {"BAD_PARAMS", "CONFLICT",
-                                         "UNSUPPORTED_CONTENT"}:
-        assert code in envelope.HINTS, f"{code} has no hint"
+    STALE_ANCHOR and RANGE_OUT_OF_BOUNDS hints are there for the
+    raisers in the resolver and view layers; BAD_PARAMS and CONFLICT carry their message."""
+    # FAMILY SURFACE: the table is now total, no deliberate gaps.
+    for code in envelope.CLOSED_CODES:
+        assert envelope.HINTS.get(code), f"{code} has no hint"
 
 
 @pytest.mark.parametrize("exc,code", [
@@ -99,93 +79,29 @@ def test_detail_rides_along():
     assert out["error"]["detail"] == {"candidates": [4, 17, 92]}
 
 
-def test_refusal_result_is_dict_like_and_iserror():
-    """The fastmcp 3.x RefusalResult contract: mapping access for
-    in-process callers, isError=true on the wire, payload intact in both
-    content and structuredContent."""
-    exc = err.TargetNotFound("paragraph 99 does not exist")
-    res = envelope.refuse(exc)
-    assert isinstance(res, envelope.RefusalResult)
-    assert res["ok"] is False
-    assert res["error"]["code"] == "NOT_FOUND"
-    assert "error" in res
-    assert res.get("missing", "dflt") == "dflt"
-
-    mcp_result = res.to_mcp_result()
-    assert mcp_result.isError is True
-    assert mcp_result.structuredContent["error"]["code"] == "NOT_FOUND"
-    assert "paragraph 99" in mcp_result.content[0].text
+def test_tool_result_is_one_compact_block_with_iserror():
+    """FAMILY SURFACE: replaces the RefusalResult contract. A refusal
+    goes on the wire once, compact, with isError=true and no structured
+    copy; in-process callers get the raw function's exception instead."""
+    import json
+    payload = envelope.refusal(err.TargetNotFound("paragraph 99 does not exist"))
+    mcp_result = envelope.tool_result(payload, is_error=True)
+    assert mcp_result.is_error is True
+    assert mcp_result.structured_content is None
+    text = mcp_result.content[0].text
+    assert json.loads(text)["error"]["code"] == "NOT_FOUND"
+    assert text == json.dumps(json.loads(text), ensure_ascii=False, separators=(",", ":"))
 
 
-def test_pack_hint_names_enable_tools():
-    """Discoverability rule 2: a refusal that DECLARES it directs the
-    caller to a disabled tool (exc.hint_tools, set at the raise site) must
-    carry the exact enable_tools call. Message text is never scanned."""
-    packs.register("insert_citation", "references", DummyTool())
-    exc = err.UnsupportedStructure(
-        "citations go through insert_citation, not raw field edits"
-    )
-    exc.hint_tools = ["insert_citation"]
+def test_hint_tools_name_the_tool_that_holds_each_op():
+    """Replaces the pack signpost: a raise site that names ops gets, as
+    data, the tool each one lives on (no enable_tools, no packs)."""
+    exc = err.WordMcpError("op 'delete_table' is not an apply_edits op")
+    exc.hint_tools = ["delete_table", "not_an_op"]
     out = envelope.refusal(exc)
-    hint = out["error"]["hint"]
-    assert "enable_tools" in hint
-    assert "references" in hint
-
-
-def test_pack_hint_absent_when_pack_enabled():
-    packs.register("insert_citation", "references", DummyTool())
-    packs.enable(["references"])
-    exc = err.UnsupportedStructure("citations go through insert_citation")
-    exc.hint_tools = ["insert_citation"]
-    out = envelope.refusal(exc)
-    assert "enable_tools" not in out["error"]["hint"]
-
-
-def test_pack_hint_ignores_message_text():
-    """Tool names appearing in the MESSAGE alone never trigger
-    the hint; only the structured hint_tools attribute does."""
-    packs.register("insert_citation", "references", DummyTool())
-    exc = err.UnsupportedStructure(
-        "citations go through insert_citation, not raw field edits"
-    )
-    out = envelope.refusal(exc)
-    assert "enable_tools" not in out["error"]["hint"]
-
-
-def test_pack_hint_skips_lite_and_unknown_tools():
-    packs.register("get_text_lite", None, DummyTool())
-    exc = err.UnsupportedStructure("use get_text_lite or wholly_unknown")
-    exc.hint_tools = ["get_text_lite", "wholly_unknown"]
-    assert envelope.pack_hint(exc) is None
-
-
-def test_disabled_tool_signpost_middleware():
-    """A tools/call to a registered but disabled tool must name the pack,
-    not dead-end as Unknown tool."""
-    from fastmcp.exceptions import NotFoundError, ToolError
-
-    packs.register("insert_citation", "references", DummyTool())
-    mw = envelope.DisabledToolSignpost()
-
-    class Ctx:
-        class message:
-            name = "insert_citation"
-
-    async def call_next(_ctx):
-        raise NotFoundError("Unknown tool: insert_citation")
-
-    with pytest.raises(ToolError) as exc:
-        asyncio.run(mw.on_call_tool(Ctx(), call_next))
-    msg = str(exc.value)
-    assert "references" in msg
-    assert "enable_tools" in msg
-
-    class CtxUnknown:
-        class message:
-            name = "never_registered"
-
-    with pytest.raises(NotFoundError):
-        asyncio.run(mw.on_call_tool(CtxUnknown(), call_next))
+    assert out["error"]["details"]["see_ops"] == [{"op": "delete_table",
+                                                  "tool": "word_structure"}]
+    assert "enable_tools" not in json.dumps(out)
 
 
 def test_no_em_dashes_in_envelope_strings():

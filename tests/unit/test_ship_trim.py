@@ -1,4 +1,4 @@
-"""Pins for the trimmed payload shape and the document-open path.
+"""Pins for the ship trim: payload shape and the document-open path.
 
 Each test states the property the trim must not lose. The token savings
 are real but they are not what these guard; what they guard is that no

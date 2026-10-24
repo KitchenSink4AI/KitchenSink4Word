@@ -291,6 +291,6 @@ def assemble_front_matter(pkg: DocxPackage, spec: dict) -> dict:
         result["note"] = (
             "no PAGE field found in any header/footer; the numbering formats "
             "are set but numbers will not display until page numbers are "
-            "added (add_page_numbers)"
+            "added (set_page_numbers)"
         )
     return result

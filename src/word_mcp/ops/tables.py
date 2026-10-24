@@ -15,10 +15,11 @@ import copy
 
 from lxml import etree
 
+from ..core import authorship as _authorship
 from ..core.errors import TargetNotFound, UnsupportedStructure, WordMcpError
 from ..core.package import DocxPackage, qn
-from . import _runmap
-from .read import body_items
+from . import _flow, _runmap
+from .read import body_items, grid_skip, grid_span, table_element, table_place, twips
 
 
 # ------------------------------------------------------------------ grid model
@@ -35,10 +36,10 @@ class CellSpan:
 
 
 def _find_table(pkg: DocxPackage, index: int) -> etree._Element:
-    for kind, idx, el in body_items(pkg):
-        if kind == "table" and idx == index:
-            return el
-    raise TargetNotFound(f"no body-level table with index {index}")
+    el = table_element(pkg, index)
+    if el is not None:
+        return el
+    raise TargetNotFound(f"no table with index {index}")
 
 
 def _grid_cols(tbl: etree._Element) -> list[etree._Element]:
@@ -53,12 +54,9 @@ def _row_zones(tr: etree._Element) -> tuple[int, int]:
     trpr = tr.find(qn("w:trPr"))
     if trpr is None:
         return 0, 0
-    before = trpr.find(qn("w:gridBefore"))
-    after = trpr.find(qn("w:gridAfter"))
-    return (
-        int(before.get(qn("w:val"), "0")) if before is not None else 0,
-        int(after.get(qn("w:val"), "0")) if after is not None else 0,
-    )
+    where = table_place(tr.getparent())
+    return (grid_skip(trpr.find(qn("w:gridBefore")), where),
+            grid_skip(trpr.find(qn("w:gridAfter")), where))
 
 
 def _set_row_zone(
@@ -87,11 +85,12 @@ def _set_row_zone(
     grid_el.set(qn("w:val"), str(count))
     cols = _grid_cols(tbl)
     n = len(cols)
+    where = table_place(tbl)
     if which == "before":
-        width = sum(int(cols[i].get(qn("w:w"), "0")) for i in range(min(count, n)))
+        width = sum(twips(cols[i].get(qn("w:w")), where) for i in range(min(count, n)))
     else:
         width = sum(
-            int(cols[i].get(qn("w:w"), "0")) for i in range(max(n - count, 0), n)
+            twips(cols[i].get(qn("w:w")), where) for i in range(max(n - count, 0), n)
         )
     if w_el is None:
         w_el = etree.Element(w_tag)
@@ -102,16 +101,14 @@ def _set_row_zone(
 
 def _row_spans(tr: etree._Element) -> list[CellSpan]:
     before, _after = _row_zones(tr)
+    where = table_place(tr.getparent())
     spans = []
     pos = before
     for tc in tr.findall(qn("w:tc")):
         tcpr = tc.find(qn("w:tcPr"))
-        span = 1
+        span = grid_span(tcpr, where)
         vmerge = None
         if tcpr is not None:
-            gs = tcpr.find(qn("w:gridSpan"))
-            if gs is not None:
-                span = int(gs.get(qn("w:val"), "1"))
             vm = tcpr.find(qn("w:vMerge"))
             if vm is not None:
                 vmerge = vm.get(qn("w:val"), "continue")
@@ -120,7 +117,20 @@ def _row_spans(tr: etree._Element) -> list[CellSpan]:
     return spans
 
 
+def _plain_grid(tbl: etree._Element) -> None:
+    """Refuse a change to the table's rows, columns or merges when a row or
+    cell sits inside a content control or custom XML (a repeating section
+    wraps each row): those rows are part of the control, and changing the
+    grid around them would break it."""
+    if _flow.wrapped_grid(tbl):
+        raise UnsupportedStructure(
+            "rows or cells of this table sit inside a content control (a repeating "
+            "section, for example), so its rows, columns and merges are left to Word; "
+            "nothing was changed. Cell text can still be written with set_cells.")
+
+
 def _table_model(tbl: etree._Element) -> tuple[list[etree._Element], list[list[CellSpan]]]:
+    _plain_grid(tbl)
     rows = tbl.findall(qn("w:tr"))
     model = [_row_spans(tr) for tr in rows]
     n_grid = len(_grid_cols(tbl))
@@ -244,6 +254,17 @@ def _set_grid_span(tc: etree._Element, span: int) -> None:
         gs.set(qn("w:val"), str(span))
 
 
+def _width_points(key: str, value, not_positive: str | None = None):
+    """A width in points: more than 0 and at most Word's 1584 (22 inches).
+    Text such as "72pt" is read; anything that is no number refuses."""
+    from .text import PAGE_PT_MAX, as_points
+
+    points = as_points(key, value)
+    if points <= 0:
+        raise WordMcpError(not_positive or f"{key} must be positive")
+    return as_points(key, points, 0, PAGE_PT_MAX)
+
+
 def _set_tc_width(tc: etree._Element, twips: int) -> None:
     tcpr = _tcpr(tc)
     tcw = tcpr.find(qn("w:tcW"))
@@ -263,8 +284,9 @@ def _new_cell(width_twips: int | None = None) -> etree._Element:
 
 def _span_width(tbl: etree._Element, span: CellSpan) -> int:
     cols = _grid_cols(tbl)
+    where = table_place(tbl)
     return sum(
-        int(cols[i].get(qn("w:w"), "0"))
+        twips(cols[i].get(qn("w:w")), where)
         for i in range(span.grid_start, min(span.grid_end, len(cols)))
     )
 
@@ -332,7 +354,7 @@ def delete_columns(pkg: DocxPackage, table_index: int, columns: list[int]) -> di
 
 
 def _col_width(tbl: etree._Element, col: int) -> int:
-    return int(_grid_cols(tbl)[col].get(qn("w:w"), "0"))
+    return twips(_grid_cols(tbl)[col].get(qn("w:w")), table_place(tbl))
 
 
 def insert_columns(
@@ -353,8 +375,8 @@ def insert_columns(
         raise TargetNotFound(f"insert position {at} out of range 0..{n}")
     if count < 1:
         raise WordMcpError("count must be >= 1")
-    if width_pt is not None and width_pt <= 0:
-        raise WordMcpError("width_pt must be positive")
+    if width_pt is not None:
+        width_pt = _width_points("width_pt", width_pt)
     width_twips = (
         int(width_pt * 20)
         if width_pt
@@ -563,26 +585,58 @@ def delete_rows(pkg: DocxPackage, table_index: int, start: int, end: int | None 
 # -------------------------------------------------------------- bulk cell ops
 
 
+def check_cell_targets(items, what: str, *, required: tuple, optional: tuple = ()) -> None:
+    """a cell address is {row, cell} (0-based integers) in every
+    table op. An unknown key ("col" was silently ignored, so the whole row
+    was formatted) or a non-integer cell refuses, naming the shape."""
+    allowed = set(required) | set(optional)
+    if not isinstance(items, list) or not items:
+        raise WordMcpError(f"{what} takes a non-empty list of objects like "
+                           '{"row": 0, "cell": 1}')
+    for i, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise WordMcpError(f"{what}[{i}] must be an object like {{\"row\": 0, \"cell\": 1}}")
+        unknown = sorted(set(item) - allowed)
+        if unknown:
+            hint = " (the column key is cell)" if {"col", "column"} & set(unknown) else ""
+            raise WordMcpError(
+                f"{what}[{i}] has unknown key(s) {unknown}{hint}; it takes "
+                f"{sorted(allowed)}, e.g. {{\"row\": 0, \"cell\": 1}}")
+        missing = [k for k in required if k not in item]
+        if missing:
+            raise WordMcpError(f"{what}[{i}] needs {missing}")
+        c = item.get("cell")
+        if "cell" in item and c is not None and (isinstance(c, bool) or not isinstance(c, int)):
+            raise WordMcpError(
+                f"{what}[{i}]: cell takes one 0-based integer, got {c!r}; give one "
+                "target per cell")
+
+
 def set_cells(
     pkg: DocxPackage,
     table_index: int,
     edits: list[dict],
     *,
     track: bool = False,
-    author: str = "Claude",
+    author: str | None = None,
 ) -> dict:
     """Bulk cell text write. Each edit: {row, cell, text} using ROW and CELL
     (not grid) coordinates as reported by get_table. One call, any number of
     cells. With track, old content is marked deleted and new content inserted,
-    attributed to `author`."""
+    attributed to `author`, and the result says who signed (tracked_as,
+    author_source)."""
+    author, _initials, author_source = _authorship.signer(author)  # the user default
+    check_cell_targets(edits, "edits", required=("row", "cell", "text"))
     tbl = _find_table(pkg, table_index)
-    rows = tbl.findall(qn("w:tr"))
+    # rows and cells numbered as get_table numbers them: a row or cell inside
+    # a content control (a repeating section) counts where Word shows it
+    rows = _flow.rows(tbl)
     applied = 0
     for edit in edits:
         r, c = edit["row"], edit["cell"]
         if not 0 <= r < len(rows):
             raise TargetNotFound(f"row {r} out of range (table has {len(rows)})")
-        tcs = rows[r].findall(qn("w:tc"))
+        tcs = _flow.cells(rows[r])
         if not 0 <= c < len(tcs):
             raise TargetNotFound(
                 f"cell {c} out of range (row {r} has {len(tcs)} cells)"
@@ -604,6 +658,9 @@ def set_cells(
     from .notes import purge_orphans
 
     result = {"cells_written": applied}
+    if track:
+        result["tracked_as"] = author
+        result["author_source"] = author_source
     purged = purge_orphans(pkg)["purged"]
     if purged:
         result["note_definitions_purged"] = purged
@@ -633,21 +690,27 @@ def format_cells(
 ) -> dict:
     """Bulk cell formatting. targets: [{row, cell}] or [{row}] for whole rows;
     row takes a 0-based index or the string "header".
-    formatting keys: shading (hex fill), bold/italic (applied to all runs),
+    formatting keys: shading (hex fill), bold/italic and color (the text
+    colour; applied to all runs and to text typed there later),
     alignment (left|center|right|justify), valign (top|center|bottom),
     padding_pt (uniform cell margin)."""
-    from .text import _ALIGN, _check_keys
+    from .text import _ALIGN, PAGE_PT_MAX, _check_keys, as_points
 
     _check_keys(
         formatting,
-        {"shading", "bold", "italic", "alignment", "valign", "padding_pt",
+        {"shading", "bold", "italic", "color", "alignment", "valign", "padding_pt",
          "text_direction"},
         "cell-formatting",
     )
+    padding = None
+    if "padding_pt" in formatting:
+        # Text such as "5" or "5pt" is read as points, never repeated.
+        padding = as_points("padding_pt", formatting["padding_pt"], 0, PAGE_PT_MAX)
 
     tbl = _find_table(pkg, table_index)
-    rows = tbl.findall(qn("w:tr"))
+    rows = _flow.rows(tbl)
     cells: list[etree._Element] = []
+    check_cell_targets(targets, "targets", required=("row",), optional=("cell",))
     for tgt in targets:
         r = tgt["row"]
         if isinstance(r, str):
@@ -665,7 +728,7 @@ def format_cells(
                 raise TargetNotFound(f"row {r} out of range")
             row_indices = [r]
         for row_index in row_indices:
-            tcs = rows[row_index].findall(qn("w:tc"))
+            tcs = _flow.cells(rows[row_index])
             if "cell" in tgt and tgt["cell"] is not None:
                 if not 0 <= tgt["cell"] < len(tcs):
                     raise TargetNotFound(
@@ -683,7 +746,9 @@ def format_cells(
                 shd = etree.SubElement(tcpr, qn("w:shd"))
             shd.set(qn("w:val"), "clear")
             shd.set(qn("w:color"), "auto")
-            shd.set(qn("w:fill"), formatting["shading"].lstrip("#"))
+            from ..core.colors import hex6
+
+            shd.set(qn("w:fill"), hex6(formatting["shading"], what="shading"))
         if "valign" in formatting:
             if formatting["valign"] not in _VALIGN:
                 raise WordMcpError(f"valign must be one of {list(_VALIGN)}")
@@ -706,11 +771,11 @@ def format_cells(
                 if td is None:
                     td = etree.SubElement(tcpr, qn("w:textDirection"))
                 td.set(qn("w:val"), val)
-        if "padding_pt" in formatting:
+        if padding is not None:
             mar = tcpr.find(qn("w:tcMar"))
             if mar is None:
                 mar = etree.SubElement(tcpr, qn("w:tcMar"))
-            tw = str(int(formatting["padding_pt"] * 20))
+            tw = str(int(padding * 20))
             for side in ("top", "left", "bottom", "right"):
                 el = mar.find(qn(f"w:{side}"))
                 if el is None:
@@ -730,6 +795,28 @@ def format_cells(
                 if jc is None:
                     jc = etree.SubElement(ppr, qn("w:jc"))
                 jc.set(qn("w:val"), val)
+        if "color" in formatting:
+            # "make the header-row word white" went to
+            # format_cells first, found no colour, and fell back to a
+            # format_text that hit the body sentence instead.
+            from .text import _apply_fmt
+
+            holders = [r_el for r_el in tc.iter(qn("w:r"))]
+            for p in tc.findall(qn("w:p")):
+                ppr = p.find(qn("w:pPr"))
+                if ppr is None:
+                    ppr = etree.Element(qn("w:pPr"))
+                    p.insert(0, ppr)
+                holders.append(ppr)  # the paragraph mark: text typed later
+            for holder in holders:
+                rpr = holder.find(qn("w:rPr"))
+                if rpr is None:
+                    rpr = etree.Element(qn("w:rPr"))
+                    if etree.QName(holder).localname == "r":
+                        holder.insert(0, rpr)
+                    else:
+                        holder.append(rpr)
+                _apply_fmt(rpr, {"color": formatting["color"]})
         for key in ("bold", "italic"):
             if key in formatting:
                 tag = qn("w:b") if key == "bold" else qn("w:i")
@@ -965,9 +1052,12 @@ def create_table(
         _resolve_anchor(pkg, after_anchor).addnext(tbl)
     else:
         _body_paragraph(pkg, after_index).addnext(tbl)
-    # Word requires a paragraph between two tables and at body end; add a
-    # spacer after the table unconditionally (harmless, removable).
-    tbl.addnext(etree.Element(qn("w:p")))
+    # Word requires a paragraph between two tables and after a table that
+    # ends the body or a cell. B9: add the spacer only then; an
+    # unconditional one left a stray empty paragraph before the next text.
+    nxt = tbl.getnext()
+    if nxt is None or nxt.tag in (qn("w:sectPr"), qn("w:tbl")):
+        tbl.addnext(etree.Element(qn("w:p")))
     pkg.mark_dirty()
     n_cols = max(len(row) for row in data)
     return {"created": {"rows": len(data), "columns": n_cols}}
@@ -984,8 +1074,8 @@ def build_table_element(
     construction path."""
     if not data or not data[0]:
         raise WordMcpError("data must be a non-empty 2D list")
-    if width_pt is not None and width_pt <= 0:
-        raise WordMcpError("width_pt must be positive")
+    if width_pt is not None:
+        width_pt = _width_points("width_pt", width_pt)
     n_cols = max(len(row) for row in data)
     total_twips = int((width_pt or 468) * 20)  # default ~6.5in usable width
     col_w = total_twips // n_cols
@@ -1028,7 +1118,12 @@ def build_table_element(
 
 def delete_table(pkg: DocxPackage, table_index: int) -> dict:
     tbl = _find_table(pkg, table_index)
-    pkg.body().remove(tbl)
+    holder = tbl.getparent()
+    holder.remove(tbl)
+    if holder.tag != qn("w:body") and not len(holder):
+        # a content control or markup wrapper left without a block: one
+        # empty paragraph, as Word leaves
+        etree.SubElement(holder, qn("w:p"))
     pkg.mark_dirty()
     from .notes import purge_orphans
 
@@ -1050,8 +1145,8 @@ def set_column_widths(
         raise WordMcpError(
             f"expected {len(cols)} widths, got {len(widths_pt)}"
         )
-    if any(w <= 0 for w in widths_pt):
-        raise WordMcpError("column widths must all be positive points")
+    widths_pt = [_width_points(f"column_widths[{i}]", w, "column widths must all be positive points")
+                 for i, w in enumerate(widths_pt)]
     for gc, w in zip(cols, widths_pt):
         gc.set(qn("w:w"), str(int(w * 20)))
     rows, model = _table_model(tbl)
@@ -1067,7 +1162,7 @@ def set_column_widths(
     return {"widths_set": len(widths_pt)}
 
 
-# ----------------------------------------------------- Table features
+# ----------------------------------------------------- table features
 
 
 def apply_table_style(

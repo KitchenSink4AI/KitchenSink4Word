@@ -1,7 +1,6 @@
 """Move_section, template transfer, properties, styles, alt text."""
 
 import shutil
-from pathlib import Path
 
 import pytest
 from docx import Document
@@ -9,8 +8,9 @@ from docx import Document
 from word_mcp.core.errors import AmbiguousTarget, TargetNotFound, WordMcpError
 from word_mcp.core.package import DocxPackage
 from word_mcp.ops import media, read, structure as sx, tables as tb, template as tp, text as tx, toc
+from make_corpus import corpus_dir
 
-CORPUS = Path(__file__).resolve().parents[1] / "corpus"
+CORPUS = corpus_dir()  # this session's synthetic corpus (tests/make_corpus.py)
 
 
 @pytest.fixture
@@ -66,7 +66,7 @@ def test_move_section_carries_subsections_and_tables(doc):
     pkg = DocxPackage(doc)
     r = sx.move_section(pkg, "Beta Section", at_end=True)
     pkg.save(do_backup=False)
-    assert r["elements"] == 6  # H1, body, table, spacer para, H2, child body
+    assert r["elements"] == 5  # H1, body, table, H2, child body (B9: no spacer before text)
     assert outline_texts(doc) == [
         "Alpha Section", "Gamma Section", "Beta Section", "Beta Child",
     ]
@@ -114,7 +114,7 @@ def test_list_section_blocks(doc):
     blocks = sx.list_section_blocks(DocxPackage(doc))
     by_heading = {b["heading"]: b["elements"] for b in blocks}
     assert by_heading["Alpha Section"] == 3
-    assert by_heading["Beta Section"] == 6
+    assert by_heading["Beta Section"] == 5  # no spacer paragraph
     assert by_heading["Beta Child"] == 2
 
 

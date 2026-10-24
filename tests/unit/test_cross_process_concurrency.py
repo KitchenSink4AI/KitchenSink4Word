@@ -59,7 +59,7 @@ def lock_dir(tmp_path, monkeypatch):
 
 def test_lock_is_published_complete_and_released_when_ours(lock_dir):
     """Atomic publish: a lockfile is never observable half-written, and
-    release removes it. (xlsx-mcp H-5: a two-syscall create let a
+    release removes it. (a two-syscall create let a
     concurrent acquirer read an EMPTY file, call it stale, and delete a
     LIVE lock.)"""
     path = lock_dir / f"{xproc.APP_SCOPE}.lock"
@@ -118,7 +118,7 @@ def test_dead_pid_and_aged_lock_are_stale(lock_dir):
 
 
 def test_recycled_pid_detected_by_process_create_time(lock_dir):
-    """Stale detection via create_time (xlsx-mcp M-1): 'is that PID alive'
+    """Stale detection via create_time (xlsx-mcp): 'is that PID alive'
     is the wrong question, because Windows recycles numbers."""
     if sys.platform != "win32":
         pytest.skip("create_time probe is Windows-only")
@@ -433,10 +433,26 @@ def test_delete_paragraphs_expect_guard_on_the_file_route(tmp_path):
 
 # ================================================ live: the two-process repros
 
+# A worker is a process of its own, so it installs the edition's license policy the way tests/conftest.py
+# does for the pytest process (in a real installation the launcher does it); without one, importing the
+# server stops with PolicyMissingError.
+_POLICY = textwrap.dedent(
+    """
+    from ks4_license_community.policy import CommunityPolicy, ProductConfig
+    from word_mcp import __version__ as _core_version
+    from word_mcp import license_policy as _license_policy
+    _license_policy.install(CommunityPolicy(
+        ProductConfig(product_id="kitchensink4word", display_name="KitchenSink4Word"), _core_version))
+    """
+)
+
 _WORKER = textwrap.dedent(
     """
     import json, sys, time
     sys.path.insert(0, sys.argv[1])
+    """
+) + _POLICY + textwrap.dedent(
+    """
     import word_mcp.server as srv
 
     path, who, epoch, mode = sys.argv[2], sys.argv[3], float(sys.argv[4]), sys.argv[5]
@@ -531,8 +547,8 @@ def two_process_doc(tmp_path_factory):
 
 @live_mark
 @needs_word
-def test_same_target_replace_no_longer_double_applies(two_process_doc):
-    """The exact repro: two processes, one open document, each replacing
+def test_h1_same_target_replace_no_longer_double_applies(two_process_doc):
+    """H1's exact repro: two processes, one open document, each replacing
     the SAME six tokens, started from a shared epoch. The matrix got six
     tokens, twelve claimed replacements, and text welded from two edits
     ('HIT-C1-00HIT-C2-00 sits on this line.') with both callers reporting
@@ -561,7 +577,7 @@ def test_same_target_replace_no_longer_double_applies(two_process_doc):
 
 @live_mark
 @needs_word
-def test_display_alerts_survives_two_overlapping_processes(
+def test_h2_display_alerts_survives_two_overlapping_processes(
     two_process_doc
 ):
     """A three-way control: two
@@ -590,6 +606,9 @@ _SHIFTER = textwrap.dedent(
     """
     import sys
     sys.path.insert(0, sys.argv[1])
+    """
+) + _POLICY + textwrap.dedent(
+    """
     import word_mcp.server as srv
     for i in range(6):
         srv.insert_paragraphs(
@@ -613,8 +632,8 @@ def _shift_document_from_another_process(path: str) -> None:
 
 @live_mark
 @needs_word
-def test_guarded_delete_refuses_instead_of_destroying(tmp_path_factory):
-    """The exact shape: an index is resolved in ONE tool call, the caller
+def test_h4_guarded_delete_refuses_instead_of_destroying(tmp_path_factory):
+    """H4's exact shape: an index is resolved in ONE tool call, the caller
     pauses the way an agent pauses to think, a second process shifts the
     document underneath, and the delete lands in the next call. No lock
     closes this — the resolve and the delete are different calls — which is

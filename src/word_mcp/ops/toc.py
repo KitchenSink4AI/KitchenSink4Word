@@ -29,10 +29,11 @@ def insert_toc(
     recalculates every field on next open (one confirmation prompt, one time)."""
     if _find_toc_field(pkg) is not None:
         raise WordMcpError(
-            "document already contains a TOC; delete_toc first or edit it in Word"
+            "document already contains a TOC; delete_element type='reference_list' first or "
+            "edit it in Word"
         )
 
-    _ensure_toc_styles(pkg, with_title=title is not None)
+    styles = _ensure_toc_styles(pkg, with_title=title is not None)
 
     sdt = etree.Element(qn("w:sdt"))
     sdtpr = etree.SubElement(sdt, qn("w:sdtPr"))
@@ -46,7 +47,7 @@ def insert_toc(
     if title is not None:
         tp = etree.SubElement(content, qn("w:p"))
         ppr = etree.SubElement(tp, qn("w:pPr"))
-        etree.SubElement(ppr, qn("w:pStyle")).set(qn("w:val"), "TOCHeading")
+        etree.SubElement(ppr, qn("w:pStyle")).set(qn("w:val"), styles["toc_heading"])
         r = etree.SubElement(tp, qn("w:r"))
         t = etree.SubElement(r, qn("w:t"))
         t.text = title
@@ -111,11 +112,11 @@ def insert_caption_list(
         if f'\\c "{label}"' in instr:
             raise WordMcpError(
                 f"document already has a caption list for {label}; delete it "
-                "first (see read_toc for its index)"
+                "first (see list_elements type='toc' for its id)"
             )
     if title is None:
         title = f"List of {label}s"
-    _ensure_toc_styles(pkg, with_title=True)
+    styles = _ensure_toc_styles(pkg, with_title=True)
 
     sdt = etree.Element(qn("w:sdt"))
     sdtpr = etree.SubElement(sdt, qn("w:sdtPr"))
@@ -127,7 +128,7 @@ def insert_caption_list(
     content = etree.SubElement(sdt, qn("w:sdtContent"))
     tp = etree.SubElement(content, qn("w:p"))
     ppr = etree.SubElement(tp, qn("w:pPr"))
-    etree.SubElement(ppr, qn("w:pStyle")).set(qn("w:val"), "TOCHeading")
+    etree.SubElement(ppr, qn("w:pStyle")).set(qn("w:val"), styles["toc_heading"])
     r = etree.SubElement(tp, qn("w:r"))
     etree.SubElement(r, qn("w:t")).text = title
 
@@ -193,17 +194,26 @@ def _find_toc_field(pkg: DocxPackage):
     return None
 
 
-def _is_toc_entry(p: etree._Element) -> bool:
+#: The built-in styles of a TOC-family field's entries.
+_ENTRY_KEYS = tuple(f"toc{i}" for i in range(1, 10)) + ("table_of_figures",)
+
+
+def _is_toc_entry(p: etree._Element, ident=None) -> bool:
+    """A paragraph in a TOC entry style ("toc 1" to "toc 9", "table of
+    figures"), by name when the package's styles are given (a localized
+    file calls toc 1 "Verzeichnis1" or "TM1"); else by English Word's IDs."""
     ps = p.find(f"{qn('w:pPr')}/{qn('w:pStyle')}")
     style = ps.get(qn("w:val")) if ps is not None else None
     if not style:
         return False
+    if ident is not None and ident.key_of(style) in _ENTRY_KEYS:
+        return True
     return (
         style.startswith("TOC") and style != "TOCHeading"
     ) or style.startswith("TableofFigures")
 
 
-def _field_entry_paragraphs(field_p: etree._Element) -> list[etree._Element]:
+def _field_entry_paragraphs(field_p: etree._Element, ident=None) -> list[etree._Element]:
     """The TOC-styled paragraphs belonging to THIS field: its own field
     range (begin..end), plus any entry paragraphs immediately following it.
 
@@ -223,7 +233,7 @@ def _field_entry_paragraphs(field_p: etree._Element) -> list[etree._Element]:
     depth = 0
     for el in sibs[start:]:
         if el.tag == qn("w:p"):
-            if _is_toc_entry(el):
+            if _is_toc_entry(el, ident):
                 entries.append(el)
             for fc in el.iter(qn("w:fldChar")):
                 kind = fc.get(qn("w:fldCharType"))
@@ -233,7 +243,7 @@ def _field_entry_paragraphs(field_p: etree._Element) -> list[etree._Element]:
                     depth = max(0, depth - 1)
         if el is field_p:
             continue  # the field paragraph is always part of the field
-        if depth == 0 and not (el.tag == qn("w:p") and _is_toc_entry(el)):
+        if depth == 0 and not (el.tag == qn("w:p") and _is_toc_entry(el, ident)):
             break  # the field has closed and this block is not an entry
     return entries
 
@@ -245,6 +255,9 @@ def read_toc(pkg: DocxPackage) -> dict:
     if not fields:
         return {"present": False, "tocs": []}
     from .read import paragraph_text
+    from .styleident import identity
+
+    ident = identity(pkg)
 
     tocs = []
     for i, field_p in enumerate(fields):
@@ -265,7 +278,7 @@ def read_toc(pkg: DocxPackage) -> dict:
                 ),
                 "text": paragraph_text(p),
             }
-            for p in _field_entry_paragraphs(field_p)
+            for p in _field_entry_paragraphs(field_p, ident)
         ]
         kind = "caption_list" if "\\c" in instr else "main"
         tocs.append(
@@ -353,16 +366,25 @@ def set_update_fields_flag(pkg: DocxPackage, on: bool = True) -> dict:
     return {"update_fields_on_open": on}
 
 
-def _ensure_toc_styles(pkg: DocxPackage, *, with_title: bool) -> None:
+def _ensure_toc_styles(pkg: DocxPackage, *, with_title: bool) -> dict:
+    """The document's TOC Heading and toc 1 to 3 style IDs (a localized file
+    names them otherwise), each defined first when the document has none:
+    {"toc_heading": id or None, "toc1": id, ...}."""
+    from .styleident import identity, own_or_new, style_id
+
     root = pkg.root("word/styles.xml")
-    have = {s.get(qn("w:styleId")) for s in root.findall(qn("w:style"))}
+    normal = style_id(pkg, "normal")
+    out: dict = {"toc_heading": None}
     dirty = False
-    if with_title and "TOCHeading" not in have:
+    if with_title:
+        sid, defined = own_or_new(pkg, "toc_heading")
+        out["toc_heading"] = sid
+    if with_title and not defined:
         s = etree.SubElement(root, qn("w:style"))
         s.set(qn("w:type"), "paragraph")
-        s.set(qn("w:styleId"), "TOCHeading")
+        s.set(qn("w:styleId"), sid)
         etree.SubElement(s, qn("w:name")).set(qn("w:val"), "TOC Heading")
-        base = "Heading1" if "Heading1" in have else "Normal"
+        base = identity(pkg).id_of("heading1") or normal
         etree.SubElement(s, qn("w:basedOn")).set(qn("w:val"), base)
         ppr = etree.SubElement(s, qn("w:pPr"))
         etree.SubElement(ppr, qn("w:outlineLvl")).set(qn("w:val"), "9")
@@ -371,13 +393,14 @@ def _ensure_toc_styles(pkg: DocxPackage, *, with_title: bool) -> None:
         etree.SubElement(rpr, qn("w:sz")).set(qn("w:val"), "32")
         dirty = True
     for lvl in (1, 2, 3):
-        sid = f"TOC{lvl}"
-        if sid not in have:
+        sid, defined = own_or_new(pkg, f"toc{lvl}")
+        out[f"toc{lvl}"] = sid
+        if not defined:
             s = etree.SubElement(root, qn("w:style"))
             s.set(qn("w:type"), "paragraph")
             s.set(qn("w:styleId"), sid)
             etree.SubElement(s, qn("w:name")).set(qn("w:val"), f"toc {lvl}")
-            etree.SubElement(s, qn("w:basedOn")).set(qn("w:val"), "Normal")
+            etree.SubElement(s, qn("w:basedOn")).set(qn("w:val"), normal)
             ppr = etree.SubElement(s, qn("w:pPr"))
             spacing = etree.SubElement(ppr, qn("w:spacing"))
             spacing.set(qn("w:after"), "100")
@@ -387,3 +410,4 @@ def _ensure_toc_styles(pkg: DocxPackage, *, with_title: bool) -> None:
             dirty = True
     if dirty:
         pkg.mark_dirty("word/styles.xml")
+    return out

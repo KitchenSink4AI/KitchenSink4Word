@@ -1,7 +1,6 @@
-"""Regression tests for edge-case findings from stress testing."""
+"""Regression tests for stress-test findings (v1.0.2)."""
 
 import shutil
-from pathlib import Path
 
 import pytest
 from docx import Document
@@ -9,8 +8,9 @@ from docx import Document
 from word_mcp.core.errors import WordMcpError
 from word_mcp.core.package import DocxPackage
 from word_mcp.ops import notes, read, tables as tb, text as tx
+from make_corpus import corpus_dir
 
-CORPUS = Path(__file__).resolve().parents[1] / "corpus"
+CORPUS = corpus_dir()  # this session's synthetic corpus (tests/make_corpus.py)
 
 
 @pytest.fixture

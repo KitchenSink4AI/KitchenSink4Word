@@ -19,7 +19,6 @@ instance restart without disturbing the others).
 from __future__ import annotations
 
 import shutil
-from pathlib import Path
 
 import pytest
 from lxml import etree
@@ -31,8 +30,9 @@ from word_mcp.core.errors import (
 )
 from word_mcp.core.package import DocxPackage, qn
 from word_mcp.ops import lists
+from make_corpus import corpus_dir
 
-CORPUS = Path(__file__).resolve().parents[1] / "corpus"
+CORPUS = corpus_dir()  # this session's synthetic corpus (tests/make_corpus.py)
 
 
 @pytest.fixture

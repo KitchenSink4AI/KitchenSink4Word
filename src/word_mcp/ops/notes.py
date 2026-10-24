@@ -1,6 +1,6 @@
 """Footnote and endnote CRUD.
 
-Conventions (per ECMA-376 and Word's own output):
+Conventions (per ECMA-376 and Word's own output; see research/20260827):
 - footnotes.xml must carry the two special notes: separator id=-1 and
   continuationSeparator id=0. Real notes use positive ids.
 - Note ids do NOT determine displayed numbers; Word numbers by body reference
@@ -161,19 +161,35 @@ def _ensure_settings_pr(pkg: DocxPackage, kind: str) -> None:
     pkg.mark_dirty("word/settings.xml")
 
 
-def _ensure_styles(pkg: DocxPackage, kind: str) -> None:
+def _note_styles(pkg: DocxPackage, kind: str) -> dict:
+    """The note text and reference style IDs a note of this kind is written
+    with: the document's own (a localized file names them otherwise), else
+    English Word's. Creates nothing (_ensure_styles does)."""
+    from .styleident import identity
+
+    ident = identity(pkg)
+    cfg = _KINDS[kind]
+    return {"text": ident.id_of(f"{kind}_text") or cfg["text_style"][0],
+            "ref": ident.id_of(f"{kind}_reference") or cfg["ref_style"][0]}
+
+
+def _ensure_styles(pkg: DocxPackage, kind: str) -> dict:
+    """The note text and reference style IDs (the document's own), each
+    defined first when the document has none: {"text": id, "ref": id}."""
+    from .styleident import own_or_new, style_id
+
     cfg = _KINDS[kind]
     root = pkg.root("word/styles.xml")
-    have = {s.get(qn("w:styleId")) for s in root.findall(qn("w:style"))}
     dirty = False
 
-    text_id, text_name = cfg["text_style"]
-    if text_id not in have:
+    text_name = cfg["text_style"][1]
+    text_id, defined = own_or_new(pkg, f"{kind}_text")
+    if not defined:
         s = etree.SubElement(root, qn("w:style"))
         s.set(qn("w:type"), "paragraph")
         s.set(qn("w:styleId"), text_id)
         etree.SubElement(s, qn("w:name")).set(qn("w:val"), text_name)
-        etree.SubElement(s, qn("w:basedOn")).set(qn("w:val"), "Normal")
+        etree.SubElement(s, qn("w:basedOn")).set(qn("w:val"), style_id(pkg, "normal"))
         etree.SubElement(s, qn("w:semiHidden"))
         etree.SubElement(s, qn("w:unhideWhenUsed"))
         ppr = etree.SubElement(s, qn("w:pPr"))
@@ -186,14 +202,15 @@ def _ensure_styles(pkg: DocxPackage, kind: str) -> None:
         etree.SubElement(rpr, qn("w:szCs")).set(qn("w:val"), "20")
         dirty = True
 
-    ref_id, ref_name = cfg["ref_style"]
-    if ref_id not in have:
+    ref_name = cfg["ref_style"][1]
+    ref_id, defined = own_or_new(pkg, f"{kind}_reference")
+    if not defined:
         s = etree.SubElement(root, qn("w:style"))
         s.set(qn("w:type"), "character")
         s.set(qn("w:styleId"), ref_id)
         etree.SubElement(s, qn("w:name")).set(qn("w:val"), ref_name)
         etree.SubElement(s, qn("w:basedOn")).set(
-            qn("w:val"), "DefaultParagraphFont"
+            qn("w:val"), style_id(pkg, "default_paragraph_font")
         )
         etree.SubElement(s, qn("w:semiHidden"))
         etree.SubElement(s, qn("w:unhideWhenUsed"))
@@ -203,6 +220,7 @@ def _ensure_styles(pkg: DocxPackage, kind: str) -> None:
 
     if dirty:
         pkg.mark_dirty("word/styles.xml")
+    return {"text": text_id, "ref": ref_id}
 
 
 def _next_id(pkg: DocxPackage, kind: str) -> int:
@@ -251,7 +269,7 @@ def add_note(
         raise WordMcpError("kind must be footnote or endnote")
     cfg = _KINDS[kind]
     _ensure_part(pkg, kind)
-    _ensure_styles(pkg, kind)
+    styles = _ensure_styles(pkg, kind)
 
     # Locate the anchor.
     target_p = None
@@ -279,14 +297,14 @@ def add_note(
     notes_root = pkg.root(cfg["part"])
     note = etree.SubElement(notes_root, qn(cfg["note"]))
     note.set(qn("w:id"), str(note_id))
-    _fill_note_content(note, cfg, note_text)
+    _fill_note_content(note, cfg, note_text, styles)
     pkg.mark_dirty(cfg["part"])
 
     # Body reference run, inserted after the run covering the anchor's end.
     covered = _runmap.split_for_range(target_p, target_end - 1, target_end)
     ref_run = etree.Element(qn("w:r"))
     rpr = etree.SubElement(ref_run, qn("w:rPr"))
-    etree.SubElement(rpr, qn("w:rStyle")).set(qn("w:val"), cfg["ref_style"][0])
+    etree.SubElement(rpr, qn("w:rStyle")).set(qn("w:val"), styles["ref"])
     ref = etree.SubElement(ref_run, qn(cfg["body_ref"]))
     ref.set(qn("w:id"), str(note_id))
     covered[-1].addnext(ref_run)
@@ -299,20 +317,23 @@ def add_note(
     return {"added": kind, "id": note_id, "position": pos}
 
 
-def _fill_note_content(note: etree._Element, cfg: dict, note_text: str) -> None:
-    """Build the note body: FootnoteText paragraph(s), self-ref mark + space in
-    the first."""
+def _fill_note_content(note: etree._Element, cfg: dict, note_text: str,
+                       styles: dict | None = None) -> None:
+    """Build the note body: note text paragraph(s), self-ref mark + space in
+    the first. ``styles``: the document's own note style IDs (_ensure_styles
+    or _note_styles); English Word's when not given."""
+    styles = styles or {"text": cfg["text_style"][0], "ref": cfg["ref_style"][0]}
     for i, para_text in enumerate(note_text.split("\n")):
         p = etree.SubElement(note, qn("w:p"))
         ppr = etree.SubElement(p, qn("w:pPr"))
         etree.SubElement(ppr, qn("w:pStyle")).set(
-            qn("w:val"), cfg["text_style"][0]
+            qn("w:val"), styles["text"]
         )
         if i == 0:
             ref_run = etree.SubElement(p, qn("w:r"))
             rpr = etree.SubElement(ref_run, qn("w:rPr"))
             etree.SubElement(rpr, qn("w:rStyle")).set(
-                qn("w:val"), cfg["ref_style"][0]
+                qn("w:val"), styles["ref"]
             )
             etree.SubElement(ref_run, qn(cfg["self_ref"]))
             sp = etree.SubElement(p, qn("w:r"))
@@ -345,7 +366,7 @@ def edit_note(
     )
     for p in note.findall(qn("w:p")):
         note.remove(p)
-    _fill_note_content(note, cfg, new_text)
+    _fill_note_content(note, cfg, new_text, _note_styles(pkg, kind))
     pkg.mark_dirty(cfg["part"])
     return {"edited": kind, "id": info["id"], "position": info["position"]}
 
@@ -425,7 +446,12 @@ def convert_notes(
             raise TargetNotFound(f"document has no {src_kind}s to convert")
 
     _ensure_part(pkg, dst_kind)
-    _ensure_styles(pkg, dst_kind)
+    dst_styles = _ensure_styles(pkg, dst_kind)
+    from .styleident import is_builtin
+
+    def _src(val, which):  # the source kind's own note style, by name
+        key = f"{src_kind}_{'text' if which == 'text' else 'reference'}"
+        return is_builtin(pkg, val, key) or val == src_cfg[f"{which}_style"][0]
 
     src_root = pkg.root(src_cfg["part"])
     dst_root = pkg.root(dst_cfg["part"])
@@ -444,11 +470,11 @@ def convert_notes(
         note.tag = qn(dst_cfg["note"])
         note.set(qn("w:id"), str(new_id))
         for ps in note.iter(qn("w:pStyle")):
-            if ps.get(qn("w:val")) == src_cfg["text_style"][0]:
-                ps.set(qn("w:val"), dst_cfg["text_style"][0])
+            if _src(ps.get(qn("w:val")), "text"):
+                ps.set(qn("w:val"), dst_styles["text"])
         for rs in note.iter(qn("w:rStyle")):
-            if rs.get(qn("w:val")) == src_cfg["ref_style"][0]:
-                rs.set(qn("w:val"), dst_cfg["ref_style"][0])
+            if _src(rs.get(qn("w:val")), "ref"):
+                rs.set(qn("w:val"), dst_styles["ref"])
         for ref in note.iter(qn(src_cfg["self_ref"])):
             ref.tag = qn(dst_cfg["self_ref"])
         dst_root.append(note)
@@ -462,8 +488,8 @@ def convert_notes(
                 rpr = run.find(qn("w:rPr"))
                 if rpr is not None:
                     rs = rpr.find(qn("w:rStyle"))
-                    if rs is not None and rs.get(qn("w:val")) == src_cfg["ref_style"][0]:
-                        rs.set(qn("w:val"), dst_cfg["ref_style"][0])
+                    if rs is not None and _src(rs.get(qn("w:val")), "ref"):
+                        rs.set(qn("w:val"), dst_styles["ref"])
                 break
         converted.append({"from_id": old_id, "to_id": str(new_id)})
 

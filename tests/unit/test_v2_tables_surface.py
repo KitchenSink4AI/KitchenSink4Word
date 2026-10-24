@@ -1,8 +1,11 @@
 """The v2 table surface exercised through the registered server tools.
 
-All fixtures are built inline with python-docx; nothing here depends on
-shared test documents. The ops-layer suite in tests/unit/test_tables.py keeps
-covering the internals.
+Self-skipping when the consolidated registrations are absent (keyed on
+modify_table_structure existing on the server module), so the file is safe
+to collect on the v1 surface. All fixtures are built inline with
+python-docx; nothing here depends on shared test documents. The ops-layer
+suite in tests/unit/test_tables.py is untouched and keeps covering the
+internals (the ops functions keep their v1 signatures).
 """
 
 from __future__ import annotations

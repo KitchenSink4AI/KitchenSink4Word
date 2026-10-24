@@ -1,6 +1,9 @@
 """Live-mode regressions: paragraph text replacement, long find strings,
 language IDs and outline detection.
 
+replace_paragraph_text is set_paragraph_text (location object) and apply_style
+takes range kwargs. Imports come from test_live_core.
+
 File-mode tests (LCID map, outlineLvl outline detection) run everywhere.
 The live-marked tests spawn their OWN Word instance via the standard fixture
 infrastructure (DispatchEx + ROT-moniker quit) and never touch documents
@@ -105,7 +108,7 @@ def _add_style(path, style_id, outline_val=None, based_on=None):
 
 
 def test_outline_detects_direct_outlinelvl(tmp_path):
-    """The NSU-template case: Normal-styled paragraph + direct w:outlineLvl
+    """The outline-based-template case: Normal-styled paragraph + direct w:outlineLvl
     must appear in get_outline, labeled outline_level."""
     path = _new_doc(tmp_path, "direct.docx", ["Chapter One", "Body text."])
     srv.set_paragraph_format(path, [0], {"outline_level": 0}, backup=False)
@@ -263,7 +266,7 @@ def ws_l_doc(tmp_path_factory):
 
 @live_mark
 @needs_word
-def test_l2_live_word_count_matches_words_own_number(ws_l_doc):
+def test_l1_l2_live_word_count_matches_words_own_number(ws_l_doc):
     path = ws_l_doc["path"]
 
     def check(s):
@@ -296,7 +299,7 @@ def test_l2_live_word_count_matches_words_own_number(ws_l_doc):
 
 @live_mark
 @needs_word
-def test_get_document_info_words_accurate(ws_l_doc):
+def test_l1_get_document_info_words_accurate(ws_l_doc):
     path = ws_l_doc["path"]
     info = srv.get_document_info(path)
     assert info["live"] is True
@@ -318,7 +321,7 @@ def test_get_document_info_words_accurate(ws_l_doc):
 
 @live_mark
 @needs_word
-def test_get_comments_live_parity(ws_l_doc):
+def test_l3_get_comments_live_parity(ws_l_doc):
     path = ws_l_doc["path"]
     result = srv.get_comments(path)    # auto → live (was a refusal)
     assert isinstance(result, list)
@@ -343,7 +346,7 @@ def test_get_comments_live_parity(ws_l_doc):
 
 @live_mark
 @needs_word
-def test_diagnose_document_honest_refusal(ws_l_doc):
+def test_l3_diagnose_document_honest_refusal(ws_l_doc):
     path = ws_l_doc["path"]
     with pytest.raises(DocumentLocked, match="by design"):
         srv.diagnose_document(path)
@@ -351,7 +354,7 @@ def test_diagnose_document_honest_refusal(ws_l_doc):
 
 @live_mark
 @needs_word
-def test_set_paragraph_text_live(ws_l_doc):
+def test_l4_set_paragraph_text_live(ws_l_doc):
     path = ws_l_doc["path"]
     paras = srv.get_text(path)
     target = next(p for p in paras if p["text"] == "Closing text paragraph.")
@@ -374,7 +377,7 @@ def test_set_paragraph_text_live(ws_l_doc):
 
 @live_mark
 @needs_word
-def test_long_find_replace_roundtrip(ws_l_doc):
+def test_l5_long_find_replace_roundtrip(ws_l_doc):
     path = ws_l_doc["path"]
     r = srv.search_and_replace(
         path, [{"find": LONG_SENT, "replace": LONG_REPLACEMENT}]
@@ -392,7 +395,7 @@ def test_long_find_replace_roundtrip(ws_l_doc):
 
 @live_mark
 @needs_word
-def test_long_find_absent_and_prefix_only(ws_l_doc):
+def test_l5_long_find_absent_and_prefix_only(ws_l_doc):
     path = ws_l_doc["path"]
     # not present at all: no crash, zero replacements
     absent = "Z" * 300
@@ -407,14 +410,14 @@ def test_long_find_absent_and_prefix_only(ws_l_doc):
 
 @live_mark
 @needs_word
-def test_scroll_to_long_find_typed_error(ws_l_doc):
+def test_l5_scroll_to_long_find_typed_error(ws_l_doc):
     with pytest.raises(WordMcpError, match="at most"):
         srv.live_scroll_to(ws_l_doc["path"], find="q" * 300)
 
 
 @live_mark
 @needs_word
-def test_curly_apostrophe_preserved_roundtrip(ws_l_doc):
+def test_l6_curly_apostrophe_preserved_roundtrip(ws_l_doc):
     """The document stores U+2019; live get_text must return U+2019 (never a
     normalized straight apostrophe), and a find string copied from that
     output must actually match (the user's failing loop)."""
@@ -424,25 +427,25 @@ def test_curly_apostrophe_preserved_roundtrip(ws_l_doc):
     assert "’" in entry["text"], (
         "live get_text lost the curly apostrophe: %r" % entry["text"]
     )
-    assert "Model’s" in entry["text"]
+    assert "Plan’s" in entry["text"]
     assert "Model's" not in entry["text"]  # no straight-apostrophe variant
     # find_text with the exact returned text must match
-    found = srv.find_text(path, "Model’s")
+    found = srv.find_text(path, "Plan’s")
     assert isinstance(found, list) and len(found) == 1
     # and search_and_replace built from get_text output must NOT no-op
     r = srv.search_and_replace(
-        path, [{"find": "Model’s", "replace": "MODELXQ’s"}]
+        path, [{"find": "Plan’s", "replace": "MODELXQ’s"}]
     )
     assert r["total"] == 1
     back = srv.search_and_replace(
-        path, [{"find": "MODELXQ’s", "replace": "Model’s"}]
+        path, [{"find": "MODELXQ’s", "replace": "Plan’s"}]
     )
     assert back["total"] == 1
 
 
 @live_mark
 @needs_word
-def test_l9_schema_parity_shapes(ws_l_doc):
+def test_l7_l9_schema_parity_shapes(ws_l_doc):
     path = ws_l_doc["path"]
     # search_and_replace: file shape + live key; old live keys retired
     r = srv.search_and_replace(
@@ -464,7 +467,7 @@ def test_l9_schema_parity_shapes(ws_l_doc):
 
 @live_mark
 @needs_word
-def test_live_outline_sees_outlinelvl_headings(ws_l_doc):
+def test_l8_live_outline_sees_outlinelvl_headings(ws_l_doc):
     path = ws_l_doc["path"]
     outline = srv.get_outline(path)    # auto → live
     by_text = {h["text"]: h for h in outline}

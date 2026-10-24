@@ -1,29 +1,37 @@
-r"""THE PRE-SHIP GREP GATE: a check that reads the artifact.
+"""THE PRE-SHIP GREP GATE: a check that reads the artifact.
 
-Publishing defects are catchable by one grep when what gets checked is the
-file itself rather than a report about the file. This is the check that
-opens the manifest.
+Every publishing defect an audit found was catchable by one
+grep, and not one of them was caught, because what got checked was the
+report about the file rather than the file. An order was given, an agent
+reported compliance, and nobody opened the manifest. This is the check that
+opens it.
 
 Five patterns, all of them things that mean "somebody was still working
-here" and none of them things a user should ever read:
+here" and none of them things a stranger should ever read:
 
-- ``COPY PENDING`` and ``FACTS TO CONVEY``, build instructions to a future
-  writer.
-- ``PLACEHOLDER``, a marker that must never reach users.
+- ``COPY PENDING`` and ``FACTS TO CONVEY``, the build's own instructions to
+  a future writer. Six of these shipped on a sibling's install screen.
+- ``PLACEHOLDER``, the marker this product was printing at users out of its
+  update-check strings until the copy fill replaced them.
 - The em dash, banned across every public surface in every language.
 - A ``user_config`` entry typed anything but ``boolean``. The install screen
   is checkboxes; a free-text box is a typo waiting to break somebody's
   install, and the manifest schema has no enum type that would make one
-  safe. ``EXEMPT_TYPED_FIELDS`` names the exceptions, and naming them here
-  is what keeps the exception from spreading.
+  safe. ``EXEMPT_TYPED_FIELDS`` names the one field approved as an
+  exception, and naming it here is what keeps the exception from spreading.
 - An absolute ``C:\\Users\\`` path, which is a build that only runs on the
   machine that built it.
 
-SCOPE. Everything in ``ENFORCED`` is clean of all five, so every hit is a
-regression. ``docs/index.html`` is on that list; the published-figure guard
-at the bottom of this file covers the same class from the other direction.
-The ``src/`` trees are deliberately NOT in scope: the em dashes in their
-refusal strings are a product decision, not a gate decision.
+SCOPE. Everything in ``ENFORCED`` is clean of all five as of the commit
+that adds this file, so the gate is green the day it lands and every hit
+after that is a regression. ``docs/index.html`` joined that list
+after four landing pages shipped figures their own READMEs
+contradicted; the published-figure guard at the bottom of this file
+covers the same class from the other direction. The ``src/`` trees are
+deliberately NOT in scope: the em dashes in their refusal strings are an
+author decision, not a gate decision. This is the KS4Web gate (``tests/unit/
+test_ship_gate.py`` there), ported so the
+family is checked by one rule rather than by one product's discipline.
 """
 
 from __future__ import annotations
@@ -58,8 +66,10 @@ FORBIDDEN_TEXT = (
 #: The absolute-path pattern, in both the spellings a JSON file can hold it.
 HOME_PATHS = ("C:\\Users\\", "C:\\\\Users\\\\")
 
-#: The typed install-screen fields that are allowed exceptions, with the
-#: type each is allowed to be.
+#: The typed install-screen fields approved as exceptions, with the
+#: type each is allowed to be. Empty for every product but KS4XL, whose
+#: folder picker was allowed by name because a directory chooser is a
+#: picker rather than a free-text box.
 EXEMPT_TYPED_FIELDS: dict[str, str] = {}
 
 
@@ -76,13 +86,13 @@ def test_no_working_state_reaches_a_shipping_surface(needle, why):
     for where, text in _sources().items():
         assert needle not in text, (
             f"{where} carries {needle!r}: {why}. This is a pattern "
-            f"seen before on a release candidate; fix "
+            f"found on a sibling's release candidate; fix "
             f"the surface, do not loosen the gate.")
 
 
 def test_no_absolute_home_path_reaches_a_shipping_surface():
     """A hardcoded user directory means the artifact runs on exactly one
-    machine. A release candidate once launched
+    machine. A sibling's first release candidate launched
     ``C:\\Users\\...\\venv\\Scripts\\...exe`` and could not have installed
     for anybody else."""
     for where, text in _sources().items():
@@ -108,7 +118,7 @@ def test_every_install_screen_field_is_a_checkbox():
             f"{where} ships typed install-screen fields {typed}. The install "
             f"screen is checkboxes; a value a user has to spell correctly "
             f"belongs in a launch file, not on this screen. An exception is "
-            f"added to EXEMPT_TYPED_FIELDS deliberately, never by a "
+            f"added to EXEMPT_TYPED_FIELDS by an explicit decision, never by a "
             f"change that found the gate inconvenient.")
 
 
@@ -119,23 +129,29 @@ def test_every_enforced_surface_is_still_a_real_file():
         assert (ROOT / rel).is_file(), rel
 
 
-#: Surfaces cut from a measured source. Every figure below is published on
-#: all three, so a change that restamps one and forgets another turns this
-#: red.
+#: Surfaces cut from a measured source. docs/index.html is a redirect stub
+#: to the community site and carries no figures. Every figure below is
+#: published on both, so a change that restamps one and forgets another turns this
+#: red. Stale landing pages once lived in exactly that gap: the
+#: README said one number and docs/index.html said another, and nothing
+#: checked either against the other.
 FIGURE_SURFACES = (
     "README.md",
-    "docs/index.html",
     "docs/llms.txt",
 )
 
 #: (figure, what it measures, the script that produces it). Values are the
 #: measurement at the commit that adds this guard. Change one only together
 #: with a re-run of the named script.
+#:
+#: A fourth element names the surfaces that carry the figure when it is not
+#: all three: the product page shows the surface figures but not the test
+#: count.
 PUBLISHED_FIGURES = (
-    ('222', 'document operations', 'scripts/count_operations.py'),
-    ('110', 'tools', 'scripts/measure_surface.py'),
-    ('10,200|10.2k', 'tokens at lite start', 'scripts/measure_surface.py'),
-    ('35,500|35.5k', 'tokens at full surface', 'scripts/measure_surface.py'),
+    ('231', 'distinct operations counting each action', 'scripts/count_operations.py'),
+    ('115', 'operations in 10 tools', 'scripts/measure_surface.py'),
+    ('9,082', 'tokens for the whole tool list', 'scripts/measure_surface.py'),
+    ('4,384', 'tests a clone of the public repository collects', 'pytest --collect-only on the release snapshot', ("README.md", "docs/llms.txt")),
 )
 
 #: (string, what it used to mean). Absent from every FIGURE_SURFACES file at
@@ -173,15 +189,75 @@ SUPERSEDED_FIGURES = (
     ('35,600', 'the pre-release 2.2.1 full-surface figure, before four com-live descriptions were narrowed'),
     ('35.600', 'the same figure with a german or spanish separator'),
     ('35 600', 'the same figure with a french separator'),
-    ('2,189', 'the 2.2.1 test count, before the test-suite cleanup'),
-    ('2.189', 'the same count with a german or spanish separator'),
-    ('2 189', 'the same count with a french separator'),
-    ('2,068', 'the 2.2.0 test count, before the 2.2.1 fixes'),
+    ('8,695', 'the 3.0.0rc2 tool-list figure, before set_header_footer gained its first-page sentence'),
+    ('8,712', 'the 3.0.0rc4 tool-list figure, before set_track_changes and the tracked picture swap'),
+    ('8.712', 'the same figure with a german or spanish separator'),
+    ('8 712', 'the same figure with a french separator'),
+    ('111 operations', 'the 3.0.0rc4 operation count, before set_track_changes'),
+    ('227 counting', 'the 3.0.0rc4 count by action, before set_track_changes'),
+    ('8,984', 'the 3.0.0rc6 tool-list figure, before author="assistant" reached the op lines'),
+    ('9,025', 'the 3.0.0 tool-list figure before update_now and update_notices'),
+    ('9.025', 'the same figure with a german or spanish separator'),
+    ('9 025', 'the same figure with a french separator'),
+    ('113 operations', 'the 3.0.0 operation count before update_now and update_notices'),
+    ('8.984', 'the same figure with a german or spanish separator'),
+    ('8 984', 'the same figure with a french separator'),
+    ('8,796', 'the tool-list figure before retrack_changes and the placement op lines'),
+    ('8.796', 'the same figure with a german or spanish separator'),
+    ('8 796', 'the same figure with a french separator'),
+    ('112 operations', 'the operation count before retrack_changes'),
+    ('228 counting', 'the count by action before retrack_changes'),
+    ('8.695', 'the same figure with a german or spanish separator'),
+    ('8 695', 'the same figure with a french separator'),
+    ('3,341', 'the 3.0.0rc4 test count, before the save-journal and user-Word checks'),
+    ('3,370', 'the 3.0.0rc5 test count, before the tracked-change work and the email rule'),
+    ('3,526', 'the 3.0.0rc6 test count, before the 3.0.0rc7 fixes and their tests'),
+    ('4,046', 'the 3.0.0rc7 count of the development tree, Business-only tests included'),
+    ('4,000', 'the 3.0.0rc8 test count, before the 3.0.0rc9 fixes and their tests'),
+    ('4,045', 'the 3.0.0rc9 test count, before the 3.0.0rc10 fixes and their tests'),
+    ('4,089', 'the 3.0.0rc10 test count, before the 3.0.0rc11 fixes and their tests'),
+    ('4,130', 'the 3.0.0rc11 test count, before the 3.0.0rc12 fixes and their tests'),
+    ('4,157', 'the 3.0.0rc12 test count before the save fix and its tests'),
+    ('4,159', 'the 3.0.0rc12 test count, before the 3.0.0rc13 numbering save fix and its tests'),
+    ('4,166', 'the 3.0.0rc13 test count, before the 3.0.0rc14 refusal wording and its tests'),
+    ('4,177', 'the 3.0.0rc14 test count, before the 3.0.0rc15 read and edit fixes and their tests'),
+    ('4,207', 'the 3.0.0rc15 test count, before the 3.0.0rc16 export refusal and release-document tests'),
+    ('4,218', 'the 3.0.0rc16 test count, before the 3.0.0rc17 table-number, watermark and read fixes and their tests'),
+    ('9,023', 'the tool-list token count before the 3.0.0rc16 export description'),
+    ('4,277', 'the 3.0.0 test count before the update-notice work and its tests'),
+    ('4,339', 'the test count before the dialog-step version test'),
+    ('4,340', 'the test count before the old-launch-settings tests'),
+    ('3,336', 'an earlier 3.0.0rc4 test count, before the read-only refusals'),
+    ('3.336', 'the same count with a german or spanish separator'),
+    ('3 336', 'the same count with a french separator'),
+    ('3,318', 'the earlier 3.0.0rc4 test count, before the restore and link checks'),
+    ('3.318', 'the same count with a german or spanish separator'),
+    ('3 318', 'the same count with a french separator'),
+    ('3,083', 'the 3.0.0rc3 test count'),
+    ('3.083', 'the same count with a german or spanish separator'),
+    ('3 083', 'the same count with a french separator'),
+    ('2,982', 'the previous 3.0.0 candidate test count'),
+    ('2.982', 'the same count with a german or spanish separator'),
+    ('2 982', 'the same count with a french separator'),
+    ('2,068', 'the 2.2.0 test count, before the 2.2.1 field-test fixes'),
     ('2.068', 'the same count with a german or spanish separator'),
     ('2 068', 'the same count with a french separator'),
-    ('2,174', 'the pre-release count, before the no-late-entry tests'),
+    ('2,174', 'the bf54af4 candidate count, before the M1 repair tests'),
     ('2.174', 'the same count with a german or spanish separator'),
     ('2 174', 'the same count with a french separator'),
+    ('2,189', 'the 2.2.1 test count'),
+    ('2.189', 'the same count with a german or spanish separator'),
+    ('2 189', 'the same count with a french separator'),
+    ('222 document operations', 'the 2.x operation count, on the README and the meta description'),
+    ('222 operations', 'the 2.x operation count'),
+    ('222 across 110', 'the 2.x operation count in the v1.6 comparison'),
+    ('110 tools', 'the 2.x flat tool count, a surface that no longer exists'),
+    ('10,200', 'the 2.x lite-start figure, a tier that no longer exists'),
+    ('10.200', 'the same figure with a german or spanish separator'),
+    ('10 200', 'the same figure with a french separator'),
+    ('35,500', 'the 2.x full-surface figure, with every pack on'),
+    ('35.500', 'the same figure with a german or spanish separator'),
+    ('35 500', 'the same figure with a french separator'),
 )
 
 
@@ -194,23 +270,15 @@ def test_every_published_figure_reads_the_same_on_every_surface():
     count is one of the figures below, so a parametrized table would move
     the number it is guarding every time somebody added a row to it."""
     missing = []
-    for figure, what, source in PUBLISHED_FIGURES:
-        for rel in FIGURE_SURFACES:
-            if not any(alt in _read(rel) for alt in figure.split('|')):
+    for figure, what, source, *only in PUBLISHED_FIGURES:
+        for rel in (only[0] if only else FIGURE_SURFACES):
+            if figure not in _read(rel):
                 missing.append(f"{rel} does not carry {figure!r} ({what}, "
                                f"measured by {source})")
     assert not missing, (
         "\n".join(missing) + "\nEither a surface was missed by a restamp or "
         "the figure moved and this table was not updated. Re-run the script "
         "that produces it; do not guess the number.")
-
-
-def test_llms_txt_carries_the_collected_test_count():
-    """The README and the landing page say only "more than 2,000 tests";
-    the exact collected count is published in llms.txt alone."""
-    assert "2,182 tests" in _read("docs/llms.txt"), (
-        "docs/llms.txt does not carry the collected test count; re-run "
-        "pytest --collect-only and restamp it.")
 
 
 def test_no_superseded_figure_survives_on_a_published_surface():

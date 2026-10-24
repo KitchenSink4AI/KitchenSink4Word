@@ -1,8 +1,9 @@
-"""v2 migration map: structure and completeness.
+"""v2 migration map: structure and completeness, both ENFORCED.
 
-The v1-side authority is the FROZEN list of the 189 tools that shipped in
-v1.6.0 (the live registry now serves the v2 surface, so it can no longer
-vouch for v1 names); the v2-side check runs against the live registry.
+Every check is enforced. The v1-side authority is the FROZEN list of the 189
+tools that shipped in v1.6.0 (the live registry now serves the v2 surface, so
+it can no longer vouch for v1 names); the v2-side check runs against the live
+registry.
 """
 
 from __future__ import annotations
@@ -14,8 +15,7 @@ from pathlib import Path
 from word_mcp import server
 
 MAP_PATH = (
-    Path(__file__).resolve().parents[2] / "src" / "word_mcp" / "data"
-    / "v1_to_v2.json"
+    Path(__file__).resolve().parents[2] / "migration" / "v1_to_v2.json"
 )
 
 # The 189 tools registered by the shipped v1.6.0 server.py, frozen at the
@@ -83,7 +83,8 @@ V1_TOOLS = frozenset({
 })
 
 # v2 targets declared in the map but not yet registered. Empty since the
-# Every target is checked against the live registry.
+# view/batch layer landed (apply_edits and get_document_view are
+# registered); the completeness check is fully live-registry enforced.
 PENDING_V2_TARGETS: set[str] = set()
 
 
@@ -121,13 +122,15 @@ def test_map_entries_name_real_v1_tools():
 
 
 def test_map_targets_are_registered_v2_tools():
-    """Every 'to' target must exist on the rebuilt v2 surface , so no migrator is pointed at a ghost."""
-    registered = {t.name for t in asyncio.run(server.mcp.list_tools())}
+    """Every 'to' target must exist on the rebuilt v2 surface (or be a
+    declared pending arrival), so no migrator is pointed at a ghost."""
+    from word_mcp import registry
+    registered = set(registry.public_ops())  # family surface: v2 tools are ops
     for v1_name, entry in _load()["tools"].items():
         target = entry["to"]
         assert target in registered or target in PENDING_V2_TARGETS, (
-            f"map entry {v1_name!r} points at {target!r}, which is not "
-            "registered"
+            f"map entry {v1_name!r} points at {target!r}, which is neither "
+            "registered nor a declared pending tool"
         )
 
 

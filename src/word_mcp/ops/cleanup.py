@@ -17,7 +17,7 @@ from __future__ import annotations
 from lxml import etree
 
 from ..core.errors import DocumentProtected
-from ..core.package import DocxPackage
+from ..core.package import DocxPackage, part_key, resolve_target
 from . import comments as _cm
 from . import protection as _pr
 from . import revisions as _rv
@@ -58,16 +58,18 @@ def _remove_part(pkg: DocxPackage, name: str) -> bool:
 
     ct_root = pkg.root("[Content_Types].xml")
     for o in list(ct_root.findall(f"{{{_CT_NS}}}Override")):
-        if o.get("PartName") == "/" + name:
+        if part_key(o.get("PartName") or "") == part_key(name):
             ct_root.remove(o)
             pkg.mark_dirty("[Content_Types].xml")
 
+    # Every relationship of the document that named the part, however its
+    # target spells it, goes with it (one left behind names a missing part).
     rels_part = "word/_rels/document.xml.rels"
-    if name.startswith("word/") and pkg.has_part(rels_part):
-        target = name.split("/", 1)[1]
+    if pkg.has_part(rels_part):
         rels_root = pkg.root(rels_part)
         for r in list(rels_root):
-            if r.get("Target") == target:
+            if ((r.get("TargetMode") or "").lower() != "external" and part_key(
+                    resolve_target("word/document.xml", r.get("Target"))) == part_key(name)):
                 rels_root.remove(r)
                 pkg.mark_dirty(rels_part)
 
@@ -115,7 +117,7 @@ def prepare_for_submission(
         raise DocumentProtected(
             f"document has an enforced editing restriction "
             f"(edit={prot.get('edit')!r}); refusing to half-clean it; run "
-            "remove_document_protection first, then retry"
+            "set_document_protection protection='none' first, then retry"
         )
 
     result: dict = {"actions": []}

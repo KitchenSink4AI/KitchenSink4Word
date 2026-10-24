@@ -2,7 +2,6 @@
 line numbering."""
 
 import shutil
-from pathlib import Path
 
 import pytest
 from docx import Document
@@ -10,8 +9,9 @@ from docx import Document
 from word_mcp.core.errors import TargetNotFound, WordMcpError
 from word_mcp.core.package import DocxPackage
 from word_mcp.ops import citecheck, furniture as f, read, stats
+from make_corpus import corpus_dir
 
-CORPUS = Path(__file__).resolve().parents[1] / "corpus"
+CORPUS = corpus_dir()  # this session's synthetic corpus (tests/make_corpus.py)
 
 
 @pytest.fixture
@@ -36,7 +36,7 @@ def test_word_count_totals_plausible(long_doc):
     t = result["totals"]
     assert t["words"] > 5000  # three chapters
     assert t["paragraphs"] > 400
-    assert len(result["sections"]) >= 40  # 47 headings in ch1-3
+    assert len(result["sections"]) >= 40  # 47 headings in long_report
 
 
 def test_section_words_sum_to_children(long_doc):

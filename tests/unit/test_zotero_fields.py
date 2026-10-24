@@ -1,4 +1,7 @@
-"""Zotero field-code preservation.
+"""Zotero field-code preservation (community feedback).
+
+com_save_open_document is com_save_document (per the 2.15 map) and
+insert_paragraphs anchors with the location object; assertions are unchanged.
 
 Zotero's Word integration stores citations as `ADDIN ZOTERO_ITEM
 CSL_CITATION {json}` fields and the bibliography as `ADDIN ZOTERO_BIBL`.
@@ -104,13 +107,13 @@ def zotero_doc(tmp_path_factory):
 def test_live_edits_preserve_zotero_field(zotero_doc):
     path, _ = zotero_doc
     # live edits AROUND the citation (doc is open in Word)
-    srv.search_and_replace(path, [{"find": "roadmap", "replace": "coalition"}])
+    srv.search_and_replace(path, [{"find": "roadmap", "replace": "keystone"}])
     srv.insert_paragraphs(
         path, [{"text": "Inserted near the citation."}],
         location={"search": {"text": "Before the citation"}},
     )
     srv.format_text(path, {"bold": True}, find="After the citation")
-    srv.search_and_replace(path, [{"find": "coalition", "replace": "roadmap"}])
+    srv.search_and_replace(path, [{"find": "keystone", "replace": "roadmap"}])
     srv.com_save_document(path)
     codes = _zotero_codes(path)
     assert len(codes) == 1

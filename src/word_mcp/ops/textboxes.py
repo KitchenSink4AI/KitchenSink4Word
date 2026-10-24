@@ -49,6 +49,39 @@ def _story_parts(pkg: DocxPackage) -> list[str]:
     return parts
 
 
+#: Namespaces this server reads: Office's own and the Open XML ones. A
+#: markup-compatibility Choice that requires only these is the one Word
+#: acts on too; one that requires anything else is skipped, as Word skips a
+#: Choice it does not understand.
+_UNDERSTOOD = ("http://schemas.openxmlformats.org/", "http://schemas.microsoft.com/office/",
+               "urn:schemas-microsoft-com:", "http://purl.oclc.org/ooxml/")
+
+
+def _selected_branch(ac: etree._Element) -> etree._Element | None:
+    """The branch of an mc:AlternateContent a reader acts on (ECMA-376
+    Part 3): its first mc:Choice whose Requires names only namespaces
+    understood here, else its mc:Fallback, else none."""
+    for branch in ac:
+        if branch.tag != f"{{{_MC_NS}}}Choice":
+            continue
+        prefixes = (branch.get("Requires") or "").split()
+        if prefixes and all(
+                (branch.nsmap.get(pfx) or "").startswith(_UNDERSTOOD) for pfx in prefixes):
+            return branch
+    return ac.find(f"{{{_MC_NS}}}Fallback")
+
+
+def _active(el: etree._Element) -> bool:
+    """Whether el sits in the branch a reader acts on of every
+    mc:AlternateContent around it."""
+    child, parent = el, el.getparent()
+    while parent is not None:
+        if parent.tag == f"{{{_MC_NS}}}AlternateContent" and child is not _selected_branch(parent):
+            return False
+        child, parent = parent, parent.getparent()
+    return True
+
+
 def _in_fallback(el: etree._Element) -> bool:
     parent = el.getparent()
     while parent is not None:
@@ -100,10 +133,13 @@ def _host_paragraph(txbx_content: etree._Element) -> etree._Element | None:
 
 
 def _enumerate_boxes(pkg: DocxPackage) -> list[dict]:
-    """All primary (non-Fallback) txbxContent elements across body, headers,
-    and footers, in document order per part. Fallback copies are the SAME
-    content duplicated for old Word versions; they are tracked as twins, not
-    listed as separate boxes."""
+    """The txbxContent elements a reader acts on across body, headers, and
+    footers, in document order per part: in each mc:AlternateContent the
+    first Choice understood here, else its Fallback (_selected_branch).
+    Fallback copies of a selected Choice are the SAME content duplicated for
+    old Word versions; they are tracked as twins, not listed as separate
+    boxes, and a Choice that requires a namespace nobody here knows is not a
+    box at all."""
     boxes: list[dict] = []
     tag = qn("w:txbxContent")
     for part in _story_parts(pkg):
@@ -119,7 +155,7 @@ def _enumerate_boxes(pkg: DocxPackage) -> list[dict]:
         else:
             body_idx = {}
         for el in pkg.root(part).iter(tag):
-            if _in_fallback(el):
+            if not _active(el):
                 continue
             host = _host_paragraph(el)
             anchor = body_idx.get(id(host)) if host is not None else None
@@ -137,13 +173,15 @@ def _enumerate_boxes(pkg: DocxPackage) -> list[dict]:
 
 
 def _fallback_twin(txbx_content: etree._Element) -> etree._Element | None:
-    """The mc:Fallback copy of the same box, when one exists."""
+    """The mc:Fallback copy of the same box, when one exists (none when the
+    box is read from the Fallback itself)."""
     parent = txbx_content.getparent()
     while parent is not None:
         if parent.tag == f"{{{_MC_NS}}}AlternateContent":
             fb = parent.find(f"{{{_MC_NS}}}Fallback")
             if fb is not None:
-                return fb.find(f".//{qn('w:txbxContent')}")
+                twin = fb.find(f".//{qn('w:txbxContent')}")
+                return None if twin is txbx_content else twin
             return None
         parent = parent.getparent()
     return None
@@ -213,7 +251,7 @@ def set_textbox_text(pkg: DocxPackage, box_index: int, text: str) -> dict:
     if not 0 <= box_index < len(boxes):
         raise TargetNotFound(
             f"no text box with index {box_index}; document has "
-            f"{len(boxes)} box(es); run get_textbox_text for the list"
+            f"{len(boxes)} box(es); get_text with textbox=true lists them"
         )
     box = boxes[box_index]
     content = box["element"]

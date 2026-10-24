@@ -1,6 +1,6 @@
-"""Adversarial stress: WORD-RENDER VALIDATION and INTERACTION PATTERNS.
+"""Adversarial stress checks: WORD-RENDER VALIDATION and INTERACTION PATTERNS.
 
-FINDING (HIGH): Rapid DispatchEx Word create/destroy cycles in a single process
+FINDING: Rapid DispatchEx Word create/destroy cycles in a single process
 cause RPC_S_CALL_FAILED (0x800706be) and RPC_S_SERVER_UNAVAILABLE (0x800706ba)
 crashes. This affects bridge.py's _word() context manager under rapid successive
 calls. All COM verification tests here run in subprocess isolation to prevent
@@ -432,7 +432,9 @@ from word_mcp.core.package import DocxPackage
 
 pythoncom.CoInitialize()
 app = win32com.client.DispatchEx("Word.Application")
-app.Visible = False
+# Visible, as the user's Word is: the live layer works only on a document a person
+# can see, never on a hidden Word's copy.
+app.Visible = True
 app.DisplayAlerts = 0
 try:
     doc = app.Documents.Open(r"{target.resolve()}", False, False, False)
@@ -519,16 +521,19 @@ pythoncom.CoUninitialize()
         insert_paragraphs(pkg, [{"text": "FILE_INSERT"}], at_end=True)
         pkg.save(str(target))
 
-        rc, out, _ = _run_com_script(f'''
+        rc, out, _err = _run_com_script(f'''
 import sys, time
 sys.path.insert(0, r"{Path(__file__).resolve().parents[2] / 'src'}")
 import pythoncom, win32com.client
 from word_mcp.com import live_ops as _lo
 pythoncom.CoInitialize()
-app = win32com.client.DispatchEx("Word.Application"); app.Visible=False; app.DisplayAlerts=0
+sys.path.insert(0, r"{Path(__file__).resolve().parent}")
+from hidden_word import guard, TEST_CAPTION
+app = win32com.client.DispatchEx("Word.Application"); app.Visible=False; app.DisplayAlerts=0; app.Caption=TEST_CAPTION
 try:
     doc = app.Documents.Open(r"{target.resolve()}", False, False, False)
-    _lo.search_and_replace(str(r"{target.resolve()}"), [{{"find":"Alpha","replace":"LIVE_EDIT"}}])
+    with guard(r"{target.parent.resolve()}"):
+        _lo.search_and_replace(str(r"{target.resolve()}"), [{{"find":"Alpha","replace":"LIVE_EDIT"}}])
     t = doc.Content.Text
     has_file = "FILE_INSERT" in t
     has_live = "LIVE_EDIT" in t
@@ -538,7 +543,7 @@ finally:
     app.Quit(0); time.sleep(1)
 pythoncom.CoUninitialize()
 ''')
-        assert rc == 0
+        assert rc == 0, _err[-1500:]
         assert "FILE=True" in out
         assert "LIVE=True" in out
 
@@ -555,7 +560,7 @@ class TestConcurrentSafety:
         from word_mcp.core.errors import DocumentLocked
         target = _livetest_doc(tmp_path, "locked.docx")
 
-        rc, out, _ = _run_com_script(f'''
+        rc, out, _err = _run_com_script(f'''
 import sys, time
 sys.path.insert(0, r"{Path(__file__).resolve().parents[2] / 'src'}")
 import pythoncom, win32com.client
@@ -577,32 +582,38 @@ finally:
     app.Quit(0); time.sleep(1)
 pythoncom.CoUninitialize()
 ''')
-        assert rc == 0
+        assert rc == 0, _err[-1500:]
         assert "LOCK_OK" in out
 
     @needs_word
     def test_auto_routes_to_live(self, tmp_path):
         """_route_live auto falls back to live when file locked."""
         target = _livetest_doc(tmp_path, "auto.docx")
-        rc, out, _ = _run_com_script(f'''
+        rc, out, _err = _run_com_script(f'''
 import sys, time
 sys.path.insert(0, r"{Path(__file__).resolve().parents[2] / 'src'}")
 import pythoncom, win32com.client
+from ks4_license_community.policy import CommunityPolicy, ProductConfig
+from word_mcp import __version__ as _core_version, license_policy as _license_policy
+_license_policy.install(CommunityPolicy(ProductConfig(product_id="kitchensink4word", display_name="KitchenSink4Word"), _core_version))
 from word_mcp.server import _route_live
 from word_mcp.com import live_ops as _lo
 from word_mcp.core.errors import DocumentLocked
 pythoncom.CoInitialize()
-app = win32com.client.DispatchEx("Word.Application"); app.Visible=False; app.DisplayAlerts=0
+sys.path.insert(0, r"{Path(__file__).resolve().parent}")
+from hidden_word import guard, TEST_CAPTION
+app = win32com.client.DispatchEx("Word.Application"); app.Visible=False; app.DisplayAlerts=0; app.Caption=TEST_CAPTION
 try:
     doc = app.Documents.Open(r"{target.resolve()}", False, False, False)
-    r = _route_live("auto", lambda: (_ for _ in ()).throw(DocumentLocked("test")), lambda: _lo.get_document_info(str(r"{target.resolve()}")))
+    with guard(r"{target.parent.resolve()}"):
+        r = _route_live("auto", lambda: (_ for _ in ()).throw(DocumentLocked("test")), lambda: _lo.get_document_info(str(r"{target.resolve()}")))
     print(f"LIVE={{r.get('live')}}")
     doc.Close(0)
 finally:
     app.Quit(0); time.sleep(1)
 pythoncom.CoUninitialize()
 ''')
-        assert rc == 0
+        assert rc == 0, _err[-1500:]
         assert "LIVE=True" in out
 
 

@@ -29,7 +29,7 @@ computed as the MAX of two independent, committed-source detectors:
      of committed-source evidence, only one container deeper. A
      single-purpose tool contributes 1.
   2. MIGRATION CAPABILITY MAP: the number of v1.6 tools that
-     src/word_mcp/data/v1_to_v2.json folds into that tool. Each v1.6 tool was one
+     migration/v1_to_v2.json folds into that tool. Each v1.6 tool was one
      separately callable operation, and the map (test-guarded, 189 of 189
      mapped) says the operation still exists at its destination, so it
      still counts once. This is the project's vetted, machine-readable
@@ -44,8 +44,11 @@ counted twice when both detectors see it. The result is a defensible
 lower bound on the distinct operations the v2 surface can perform, drawn
 entirely from two committed sources with zero hand-math.
 
-The same definition can run against a v1.6 checkout for comparison, where
-detector 2 reduces to 1 per registration (--migration unit).
+The same definition runs against a v1.6 checkout for comparison, where
+detector 2 reduces to 1 per registration: see
+scripts/count_operations_v16.py. Both trees are measured by one yardstick,
+so a capability counts once where it was registered and once where it
+survives, never twice on either side.
 
 The two pack-toggle tools (enable_tools, disable_tools) are surface
 plumbing, not document operations, and are excluded.
@@ -62,10 +65,11 @@ this definition and counting them would change the yardstick rather than
 measure the surface.
 
 Run:  .venv/Scripts/python.exe -X utf8 scripts/count_operations.py
-      ... --json <file>    (write a per-tool snapshot)
-      ... --check <file>   (diff against a stored snapshot)
+      ... --json scripts/operations_snapshot.json   (write per-tool snapshot)
+      ... --check scripts/operations_snapshot.json  (diff against snapshot)
       ... --root <checkout> --decorator mcp.tool --migration unit
-          (measure a v1.6 checkout with the same definition)
+          (measure a v1.6 checkout with the same definition; see
+           scripts/count_operations_v16.py)
 """
 
 from __future__ import annotations
@@ -73,6 +77,7 @@ from __future__ import annotations
 import argparse
 import ast
 import importlib
+import pathlib
 import json
 import sys
 from collections import defaultdict
@@ -93,8 +98,11 @@ def configure(root: Path):
     global SRC, SERVER_PY, MIGRATION_JSON, server_mod
     SRC = root / "src"
     SERVER_PY = SRC / "word_mcp" / "server.py"
-    MIGRATION_JSON = root / "src" / "word_mcp" / "data" / "v1_to_v2.json"
+    MIGRATION_JSON = root / "migration" / "v1_to_v2.json"
     sys.path.insert(0, str(SRC))
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    import _bootstrap
+    _bootstrap.use_community()
     server_mod = importlib.import_module("word_mcp.server")
     return server_mod
 
@@ -109,9 +117,10 @@ DISPATCH_NAMES = (
 EXCLUDE = {"enable_tools", "disable_tools"}
 
 
-def _decorated_with_tool(node: ast.FunctionDef, decorator: str = "_tool") -> bool:
+def _decorated_with_tool(node: ast.FunctionDef, decorator: str = "_op") -> bool:
     """True when the function carries the checkout's tool decorator.
-    v2 registers through @_tool("pack"); v1.6 through @mcp.tool()."""
+    v3 (family surface) registers through @_op, v2 through @_tool("pack"),
+    v1.6 through @mcp.tool()."""
     attr = decorator.split(".")[-1]
     for dec in node.decorator_list:
         target = dec.func if isinstance(dec, ast.Call) else dec
@@ -471,7 +480,7 @@ def _migration_ops(mode: str):
     return dict(per_dest)
 
 
-def measure(decorator: str = "_tool", migration: str = "map") -> dict:
+def measure(decorator: str = "_op", migration: str = "map") -> dict:
     tree = ast.parse(SERVER_PY.read_text(encoding="utf-8"))
     tool_fns = {
         n.name: n
@@ -532,8 +541,8 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--root", default=str(ROOT),
                     help="checkout to measure (default: this repo)")
-    ap.add_argument("--decorator", default="_tool",
-                    help="tool decorator: _tool (v2) or mcp.tool (v1.6)")
+    ap.add_argument("--decorator", default="_op",
+                    help="op decorator: _op (v3), _tool (v2) or mcp.tool (v1.6)")
     ap.add_argument("--migration", default="map", choices=("map", "unit"),
                     help="second detector: migration map (v2) or unit (v1.6)")
     ap.add_argument("--label", default="")

@@ -3,17 +3,16 @@
 Why this exists:
 
 ``com/serial.py`` holds a process-wide RLock, and it says so honestly: it
-serializes THIS server process. Testing ran two independent server
-processes against one Word instance and measured 49 overlapping operation
-pairs across 50 operations. Word's own STA serializes individual COM
-CALLS, but a tool call is a SEQUENCE of calls -- resolve a target, then
-write it -- and nothing kept two processes from interleaving inside one
-sequence:
+serializes THIS server process. Two independent server processes against
+one Word instance overlapped in 49 of 50 operations when measured. Word's
+own STA serializes individual COM CALLS, but a tool call is a SEQUENCE of
+calls -- resolve a target, then write it -- and nothing kept two processes
+from interleaving inside one sequence:
 
-- Two live ``search_and_replace`` calls on the same token both ran
-  Find, both got a Range over the same characters, and both wrote. Six
-  tokens produced twelve claimed replacements and text welded together
-  from two edits, with both callers reporting success.
+- Two live ``search_and_replace`` calls on the same token both ran Find,
+  both got a Range over the same characters, and both wrote. Six tokens
+  produced twelve claimed replacements and text welded together from two
+  edits, with both callers reporting success.
 - ``DisplayAlerts`` is APPLICATION state. Process B snapshotted the
   ``wdAlertsNone`` that process A was holding, A restored the real value,
   then B restored ``wdAlertsNone``. Word was left with alerts suppressed
@@ -23,9 +22,7 @@ sequence:
   CROSS-CALL race that no lock can close; ``expect=`` guards handle that
   one (live_ops), and this lock closes the within-call half.
 
-Design, ported from the Excel sibling's ``core/safesave.write_lock``
-(xlsx-mcp commits 31934c2 and 20bb3fe), which learned these lessons the
-expensive way:
+The design is the Excel editor's ``core/safesave.write_lock``:
 
 - **Atomic publish.** The payload is written to a private temp file and
   hard-linked into place, so the lockfile is never observable
@@ -39,25 +36,32 @@ expensive way:
   equality; our own PID under a foreign token is stale by definition.
 - **Release only if ours.** Unconditional unlink is how a leaked lock
   outlives every writer.
-- **Stale detection via process create time.** xlsx-mcp's PidJournal fix
-  (M-1) proved that "is some process holding that number right now" is
-  the wrong question: Windows recycles PIDs, and the answer can be the
-  user's own application. The lock payload records the holder's process
+- **A release never leaves the file behind** (core/lockrelease.py). A
+  waiting server reads the lockfile on every poll, and on Windows that read
+  blocks the holder's unlink for a moment. The old release swallowed the
+  failure, the file kept our token, and our next acquisition took it for a
+  nested hold and never released it: every other server waited out the full
+  window on every live edit until this process exited. The release now
+  retries, a lockfile still ours goes to a sweeper thread, and the
+  outermost hold in this process adopts a lockfile with its own token.
+- **Stale detection via process create time.** "Is some process holding
+  that number right now" is the wrong question: Windows recycles PIDs,
+  and the answer can be the user's own application. The lock payload records the holder's process
   creation time (ctypes ``GetProcessTimes``, no psutil dependency), and a
   live PID whose creation time does not match is a recycled number, which
   makes a same-host lock stale. Age never revokes live ownership; named
   foreign-host locks are never reclaimed using local PID observations.
 
-Scope: APPLICATION, not document. The alerts problem leaked between two processes editing
-DIFFERENT documents, because the state they corrupted belongs to
-Word.Application, and the two same-token callers reach one Application anyway. A
-per-document lock would leave it open. The cost is one cross-process
-owner at a time; each caller's policy decides whether a held lock causes
-immediate refusal or a bounded wait. Word's STA already admitted one COM
-call at a time, and testing measured a 1191 ms median per live
-operation under load either way.
+Scope: APPLICATION, not document. The DisplayAlerts leak happened between
+two processes editing DIFFERENT documents, because the state they
+corrupted belongs to Word.Application, and two callers of the same token
+reach one Application anyway. A per-document lock would leave the alerts
+leak open. The cost is one cross-process owner at a time; each caller's
+policy decides whether a held lock causes immediate refusal or a bounded
+wait. Word's STA already admitted one COM call at a time, and a live
+operation took a 1191 ms median under load either way.
 
-Deliberate deviation from the Excel port: the lockfile lives in a local
+One deliberate difference from the Excel editor: the lockfile lives in a local
 per-user directory, NOT beside the document. The live route never writes
 the document's folder (it has no backup slots, by design), the target may
 sit on OneDrive or a network share where a stray lockfile would sync, and
@@ -78,6 +82,7 @@ import time
 import uuid
 from pathlib import Path
 
+from ..core import lockrelease
 from ..core.errors import LiveLockTimeout
 from . import serial as _serial
 
@@ -88,7 +93,7 @@ _LOCK_DIR_ENV = "KS4W_LIVE_LOCK_DIR"
 APP_SCOPE = "word-app"
 
 #: How long an acquirer waits for a live holder before refusing. Live COM
-#: operations are SLOW -- testing measured a 1191 ms median under load,
+#: operations are SLOW -- a 1191 ms median was measured under load,
 #: and a 20-mutation batch is one held session -- so the wait is generous.
 #: A refusal here must mean "the other server is genuinely stuck", never
 #: "the other server was doing ordinary work".
@@ -208,6 +213,9 @@ _MUTEX_GUARD = threading.Lock()
 #: refusal can name it. Written only by the thread holding that mutex.
 _MUTEX_HOLDERS: dict[str, str] = {}
 
+#: Deletes lockfiles a release could not, while this process lives.
+_SWEEPER = lockrelease.Sweeper("ks4w-live-lock-sweeper")
+
 
 def _mutex_for(key: str) -> threading.RLock:
     with _MUTEX_GUARD:
@@ -285,9 +293,25 @@ def _is_ours(info: dict) -> bool:
     return not _foreign_host(info) and info.get("token") == _OWNER_TOKEN
 
 
-def _break_lock(lock_path: Path) -> None:
-    with contextlib.suppress(OSError):
-        lock_path.unlink(missing_ok=True)
+def _break_lock(lock_path: Path, judged: dict) -> None:
+    """Delete a lock nobody holds (stale or unreadable), with one winner
+    (core/lockrelease.py break_stale): ``judged`` is the record the acquire
+    loop read, or {} for a file it could not read, and the file goes only
+    while it is still that one. Two waiters that had both read a dead
+    holder's lockfile used to both delete "the lockfile", and the slower one
+    deleted the live lock the faster one had just published. A failure is
+    left to the acquire loop, which looks again on its next pass."""
+    lockrelease.break_stale(lock_path, judged, _read_lock_info,
+                            _UNREADABLE_GRACE_SECONDS)
+
+
+def _deletable(lock_path: Path) -> bool:
+    """The lockfile is there and this process may remove it: it carries our
+    token, or it cannot be read at all (the old release's rule)."""
+    if not lockrelease.present(lock_path):
+        return False
+    info = _read_lock_info(lock_path)
+    return not info or _is_ours(info)
 
 
 def _is_stale(info: dict) -> bool:
@@ -322,7 +346,8 @@ def _holder_detail(info: dict) -> str:
 
 
 def _acquire_lockfile(
-    lock_path: Path, holder: str, wait: float, *, refuse_if_held: bool = False
+    lock_path: Path, holder: str, wait: float, *, refuse_if_held: bool = False,
+    adopt_own: bool = False,
 ) -> bool:
     """Create the advisory lockfile. Returns True when this call created it
     (and must therefore remove it); False for a re-entrant same-process
@@ -330,13 +355,20 @@ def _acquire_lockfile(
 
     refuse_if_held: never wait. A live foreign holder, or a lockfile still
     inside its unreadable grace, raises CallNotStarted at once; a stale
-    lock is broken exactly as in the waiting form."""
+    lock is broken exactly as in the waiting form (so no call starts late).
+
+    ``adopt_own`` is set by the outermost hold in this process. A lockfile
+    with our token is then a leftover that an earlier release could not
+    delete, not a hold, so this call takes it over (returns True) and the
+    hold releases it when it ends."""
     deadline = time.monotonic() + wait
     while True:
         if _publish_lockfile(lock_path, holder):
             return True
         info = _read_lock_info(lock_path)
         if _is_ours(info):
+            if adopt_own:
+                return True
             # This process instance already holds it; the in-process mutex
             # (held by the caller) is the real serializer and a nested
             # acquisition must not deadlock.
@@ -349,7 +381,7 @@ def _acquire_lockfile(
             except OSError:
                 continue                      # it vanished; try again
             if time.time() - born > _UNREADABLE_GRACE_SECONDS:
-                _break_lock(lock_path)
+                _break_lock(lock_path, info)
             elif refuse_if_held:
                 raise _serial.busy_refusal(str(lock_path))
             elif time.monotonic() > deadline:
@@ -363,7 +395,7 @@ def _acquire_lockfile(
                 time.sleep(_POLL_SECONDS)
             continue
         if _is_stale(info):
-            _break_lock(lock_path)
+            _break_lock(lock_path, info)
             continue
         if refuse_if_held:
             raise _serial.busy_refusal(_holder_detail(info))
@@ -387,13 +419,12 @@ def _acquire_lockfile(
         time.sleep(_POLL_SECONDS)
 
 
-def _release_lockfile(lock_path: Path) -> None:
-    """Remove the lockfile ONLY while it is still ours. Unconditional
-    unlink is how a leaked lock outlives every writer."""
-    info = _read_lock_info(lock_path)
-    if info and not _is_ours(info):
-        return
-    _break_lock(lock_path)
+def _release_lockfile(lock_path: Path) -> bool:
+    """Remove the lockfile ONLY while it is still ours, and make sure it
+    went. Unconditional unlink is how a leaked lock outlives every writer.
+    A failed unlink is retried; returns False when the file is still ours
+    after every retry, and cross_process_lock hands it to the sweeper."""
+    return lockrelease.release_lockfile(lock_path, _deletable)
 
 
 def holder_info(scope: str = APP_SCOPE) -> dict | None:
@@ -437,7 +468,7 @@ def cross_process_lock(
     hosted, and it never silently claims cross-process coverage it does not
     have (see ``lock_state``).
 
-    refuse_if_held: BOTH layers are taken without
+    refuse_if_held (so no call starts late): BOTH layers are taken without
     waiting. If another thread of this process holds the local mutex, or a
     live holder in another process holds the lockfile, CallNotStarted is
     raised before the caller's body and nothing is left waiting that could
@@ -469,15 +500,23 @@ def cross_process_lock(
             lock_path = None
         if lock_path is not None:
             owns = _acquire_lockfile(
-                lock_path, holder, wait, refuse_if_held=refuse_if_held
+                lock_path, holder, wait, refuse_if_held=refuse_if_held,
+                adopt_own=outermost,
             )
+            if owns:
+                _SWEEPER.forget(scope)
         yield owns
     finally:
-        if owns and lock_path is not None:
-            _release_lockfile(lock_path)
-        if outermost:
-            _MUTEX_HOLDERS.pop(scope, None)
-        mutex.release()
+        try:
+            if (
+                owns and lock_path is not None
+                and not _release_lockfile(lock_path)
+            ):
+                _SWEEPER.add(scope, lock_path, mutex, _deletable)
+        finally:
+            if outermost:
+                _MUTEX_HOLDERS.pop(scope, None)
+            mutex.release()
 
 
 def lock_state() -> dict:

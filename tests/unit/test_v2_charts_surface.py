@@ -1,8 +1,9 @@
-"""v2 surface: charts.
+"""The v2 surface for charts (2.7 slice).
 
-insert_chart / set_chart_data and delete_element(type:"chart"). The deep
-structural chart gates stay in tests/unit/test_charts.py (ops layer); this
-file checks the renamed surface routes to them.
+insert_chart / set_chart_data renames and delete_element(type:"chart"). The deep
+structural chart gates stay in tests/unit/test_charts.py (ops layer,
+unchanged); this file checks the renamed surface routes to them. The original
+v1 test file is untouched.
 """
 
 from pathlib import Path
@@ -16,7 +17,7 @@ from word_mcp.core.package import DocxPackage
 
 pytestmark = pytest.mark.skipif(
     not hasattr(srv, "insert_chart"),
-    reason="v2 surface not registered",
+    reason="v2 surface not yet registered",
 )
 
 DATA = {

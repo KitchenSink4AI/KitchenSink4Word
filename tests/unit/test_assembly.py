@@ -35,13 +35,14 @@ from word_mcp.ops import media
 from word_mcp.ops import notes
 from word_mcp.ops import tables as tb
 from word_mcp.ops.read import body_items, paragraph_text
+from make_corpus import corpus_dir
 
 R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
 CT_NS = "http://schemas.openxmlformats.org/package/2006/content-types"
 WP = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
 
-CORPUS = Path(__file__).parent.parent / "corpus"
+CORPUS = corpus_dir()  # this session's synthetic corpus (tests/make_corpus.py)
 
 CAT_DATA = {
     "categories": ["Alpha", "Beta"],
@@ -726,10 +727,10 @@ def test_full_integrity_after_positioned_insert(rich, tmp_path):
 
 @pytest.mark.skipif(
     not (CORPUS / "long_report.docx").exists(),
-    reason="tests/corpus/long_report.docx not present",
+    reason="the generated long_report.docx is not present",
 )
 def test_corpus_insert_into_real_document(tmp_path):
-    """Insert a small synthetic doc into a copy of a real corpus document
+    """Insert a small synthetic doc into a copy of a generated corpus document
     (corpus files are never modified) and assert the validate_document
     criteria: package opens, notes consistent, fields balanced."""
     target = tmp_path / "corpus_copy.docx"

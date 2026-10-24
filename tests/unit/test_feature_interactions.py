@@ -3,7 +3,6 @@ encodes a way features could plausibly break each other.
 """
 
 import shutil
-from pathlib import Path
 
 import pytest
 from docx import Document
@@ -24,8 +23,9 @@ from word_mcp.ops import (
     template as tp,
     text as tx,
 )
+from make_corpus import corpus_dir
 
-CORPUS = Path(__file__).resolve().parents[1] / "corpus"
+CORPUS = corpus_dir()  # this session's synthetic corpus (tests/make_corpus.py)
 
 
 @pytest.fixture
@@ -108,7 +108,7 @@ def test_protection_with_tracked_writing(doc):
     pkg.save(do_backup=False)
 
     pkg2 = DocxPackage(doc)
-    assert pr.get_protection(pkg2)["edit"] == "trackedChanges"
+    assert pr.get_protection(pkg2)["edit"] == "tracked_changes"  # snake_case values
     assert read.revision_summary(pkg2)["by_author"]["Author A"] >= 1
     # Accept while protected (file-level ops are not bound by Word's UI locks).
     rv.accept_revisions(pkg2)

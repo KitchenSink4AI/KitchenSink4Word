@@ -20,15 +20,165 @@ _HEADING_STYLES = {f"Heading{i}": i for i in range(1, 10)}
 _HEADING_STYLES.update({f"heading {i}": i for i in range(1, 10)})
 
 
+class _StyleOutline(dict):
+    """styleId -> heading level from w:outlineLvl (see _style_outline_map),
+    carrying `headings`: styleId -> level of the document's built-in Heading
+    styles, found by name (localized Word writes "berschrift1" or
+    "1" as the ID of "heading 1"). A plain dict passed instead falls back
+    to the canonical IDs."""
+
+    headings: dict[str, int] = _HEADING_STYLES
+
+
+def _outline_val(lvl: etree._Element, where: str) -> int:
+    """w:outlineLvl's value as a number; a value that is not one (
+    "banana", empty, missing) is refused with the place it sits, never an
+    engine error."""
+    raw = lvl.get(qn("w:val"))
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        from ..core.errors import DocumentCorrupt
+
+        raise DocumentCorrupt(
+            f"{where} has the outline level {raw!r}, which is not a whole number (Word "
+            "writes 0 to 9), so the document's headings cannot be read. Nothing was "
+            "changed. Correct the value, or open the file in Word and save it again, then "
+            "retry.") from None
+
+
+# ------------------------------------------------- numbers in a table's markup
+
+
+_WRAP_CONTENT, _CXML_TAG = qn("w:sdtContent"), qn("w:customXml")
+_MC_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+_MC_CHOICE, _MC_FALLBACK = f"{{{_MC_NS}}}Choice", f"{{{_MC_NS}}}Fallback"
+_MC_ALT = f"{{{_MC_NS}}}AlternateContent"
+
+
+def table_place(tbl: etree._Element | None) -> str:
+    """How an answer names a table: "Table N" for a body-level table (its
+    index among them, as get_table counts), else where it sits."""
+    parent = tbl.getparent() if tbl is not None else None
+    # A table in the body, or in a content control, custom XML markup or the
+    # branch of an alternate-content block that holds body blocks, is
+    # numbered in document order (see flow_items).
+    body = next((a for a in tbl.iterancestors(qn("w:body"))), None) if tbl is not None else None
+    if body is not None and (parent is body or parent.tag in (_WRAP_CONTENT, _CXML_TAG, _MC_CHOICE, _MC_FALLBACK)):
+        from ._flow import blocks
+
+        tables = [el for el, _w in blocks(body, (qn("w:tbl"),))]
+        if tbl in tables:
+            return f"Table {tables.index(tbl)}"
+    if parent is not None and parent.tag == qn("w:tc"):
+        return "A table inside a table cell"
+    return "A table outside the body text (in a header, footer or note)"
+
+
+def _refuse_number(where: str, what: str, raw: object, wanted: str) -> None:
+    from ..core.errors import DocumentCorrupt
+
+    raise DocumentCorrupt(
+        f"{where} has {what} {raw!r}, which is not {wanted}, so the table cannot be read. "
+        "Nothing was changed. Correct the value, or open the file in Word and save it "
+        "again, then retry.") from None
+
+
+def _whole(raw: object, least: int) -> int | None:
+    try:
+        value = int(raw)  # " 2 " and "+2" read as before
+    except (TypeError, ValueError):
+        return None
+    return value if value >= least else None
+
+
+def grid_span(tcpr: etree._Element | None, where: str) -> int:
+    """A cell's w:gridSpan: the grid columns it covers (1 when absent or
+    given no value). One that is not a whole number of at least 1 is
+    refused with the place it sits, never an engine error."""
+    gs = tcpr.find(qn("w:gridSpan")) if tcpr is not None else None
+    raw = gs.get(qn("w:val")) if gs is not None else None
+    if raw is None:
+        return 1
+    value = _whole(raw, 1)
+    if value is None:
+        _refuse_number(where, "a cell whose column span is", raw,
+                       "a whole number of columns (Word writes 1 or more)")
+    return value
+
+
+def grid_skip(el: etree._Element | None, where: str) -> int:
+    """A row's w:gridBefore or w:gridAfter: grid columns it skips (0 when
+    absent)."""
+    raw = el.get(qn("w:val")) if el is not None else None
+    if raw is None:
+        return 0
+    value = _whole(raw, 0)
+    if value is None:
+        _refuse_number(where, "a row that skips", raw,
+                       "a whole number of grid columns (Word writes 0 or more)")
+    return value
+
+
+#: Twips per unit of a measure written with its unit (ECMA-376 allows
+#: "2.5cm" or "1in" where Word itself writes whole twips).
+_TWIPS_PER = {"mm": 1440 / 25.4, "cm": 1440 / 2.54, "in": 1440.0, "pt": 20.0,
+              "pc": 240.0, "pi": 240.0}
+_MEASURE = re.compile(r"\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*(mm|cm|in|pt|pc|pi)\s*")
+
+
+def twips(raw: object, where: str) -> int:
+    """A width in twips: a whole number, or a measure with its unit (read
+    and converted); 0 when absent. Anything else is refused with the place
+    it sits."""
+    if raw is None:
+        return 0
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        pass
+    m = _MEASURE.fullmatch(raw) if isinstance(raw, str) else None
+    if m is None:
+        _refuse_number(where, "a column width of", raw,
+                       "a whole number of twips or a measure with its unit (such as 2.5cm)")
+    return round(float(m.group(1)) * _TWIPS_PER[m.group(2)])
+
+
+#: Characters Word displays as a space when they sit inside w:t.
+#: Word's own elements: "{namespace}" of WordprocessingML, before the local name.
+_W_PREFIX = "{" + NSMAP["w"] + "}"
+_SHOWN_AS_SPACE = {10: " ", 13: " "}
+
+
+def _run_children(r: etree._Element):
+    """The elements a run shows, in order: its children, with an
+    mc:AlternateContent in the run read through the one branch a current
+    reader shows (the first Choice whose Requires it understands, else the
+    Fallback), as Word shows it; one inside the branch of another is read the
+    same way, at every level."""
+    for child in r:
+        if child.tag == _MC_ALT:
+            from ._flow import chosen_branch
+
+            branch = chosen_branch(child)
+            if branch is not None:
+                yield from _run_children(branch)
+        else:
+            yield child
+
+
 def run_text(r: etree._Element, *, include_deleted: bool = False) -> str:
     """Text of one w:r, honoring tabs and breaks. Deleted text excluded by default."""
     parts: list[str] = []
-    for child in r:
-        tag = etree.QName(child).localname
+    for child in _run_children(r):
+        if not isinstance(child.tag, str) or not child.tag.startswith(_W_PREFIX):
+            continue  # another namespace's lookalike (x:t, x:br) is not Word's text
+        tag = child.tag[len(_W_PREFIX):]
         if tag == "t":
-            parts.append(child.text or "")
+            # a literal line break inside w:t displays as a space.
+            parts.append((child.text or "").translate(_SHOWN_AS_SPACE))
         elif tag == "delText" and include_deleted:
-            parts.append(child.text or "")
+            parts.append((child.text or "").translate(_SHOWN_AS_SPACE))
         elif tag == "tab":
             parts.append("\t")
         elif tag == "br":
@@ -51,16 +201,107 @@ def paragraph_text(p: etree._Element, *, include_deleted: bool = False) -> str:
     Text-box content is excluded — it is a separate story that Word stores
     TWICE (mc:Choice + mc:Fallback), so counting it here doubles it; use
     ops/textboxes.py for box text."""
-    from ._runmap import _in_textbox
-
     parts: list[str] = []
-    for r in p.iter(qn("w:r")):
-        # Runs inside w:del hold w:delText only; run_text already skips those
-        # unless include_deleted is set.
-        if _in_textbox(r, p):
+    for r in shown_runs(p):
+        # A run inside w:del or w:moveFrom is gone from the final text. A
+        # moved-from run keeps its words in w:t (only w:del uses w:delText),
+        # so without this a moved sentence read twice: at its old place and
+        # at its new one (w:moveTo).
+        if not include_deleted and _in_removed(r, p):
             continue
         parts.append(run_text(r, include_deleted=include_deleted))
     return "".join(parts)
+
+
+_FLD_CHAR, _FLD_TYPE = qn("w:fldChar"), qn("w:fldCharType")
+_MC_IGNORABLE = f"{{{_MC_NS}}}Ignorable"
+_W_NS = NSMAP["w"]
+
+
+def ignorable_namespaces(el: etree._Element) -> set[str]:
+    """The namespaces the document lists in mc:Ignorable at el or above it:
+    a reader that does not understand one skips its elements, with
+    everything inside them, and Word skips these."""
+    out: set[str] = set()
+    node: etree._Element | None = el
+    while node is not None:
+        listed = node.get(_MC_IGNORABLE)
+        if listed:
+            for prefix in listed.split():
+                uri = node.nsmap.get(prefix)
+                if uri:
+                    out.add(uri)
+        node = node.getparent()
+    return out
+
+
+def _in_ignorable(el: etree._Element, stop: etree._Element) -> bool:
+    """Inside an element of an ignorable namespace, below stop. The
+    namespaces an element may skip are the ones listed in mc:Ignorable on
+    itself or on any element above it (the root, the paragraph, or a wrapper
+    below the paragraph that declares its own), so each element is judged by
+    its own scope."""
+    for anc in el.iterancestors():
+        if anc is stop:
+            break
+        ns = etree.QName(anc).namespace if isinstance(anc.tag, str) else None
+        if ns is None or ns == _W_NS or ns == _MC_NS:
+            continue
+        if ns in ignorable_namespaces(anc):
+            return True
+    return False
+
+
+def shown_runs(p: etree._Element):
+    """The runs of a paragraph whose text Word can show, in order: runs in a
+    text box (a story of its own) are left out, and so are the runs inside a
+    field's code, between its begin and its separate. There the only text is
+    the stored result of a field nested in the instructions, such as the REF
+    in { IF { REF Budget } > 1000 "Over plan" "Under plan" }, which Word does
+    not show. A field nested in another field's result is shown. A field
+    begun in an earlier paragraph is not tracked here."""
+    from ._runmap import _in_textbox
+
+    fields: list[bool] = []          # per open field: past its separate yet
+    for r in p.iter(qn("w:r")):
+        if _in_textbox(r, p) or _in_ignorable(r, p):
+            continue
+        chars = r.findall(_FLD_CHAR)
+        if not chars:
+            if all(fields):
+                yield r
+            continue
+        for fc in chars:
+            kind = fc.get(_FLD_TYPE)
+            if kind == "begin":
+                fields.append(False)
+            elif kind == "separate" and fields:
+                fields[-1] = True
+            elif kind == "end" and fields:
+                fields.pop()
+        yield r
+
+
+def _in_removed(el: etree._Element, stop: etree._Element) -> bool:
+    """Inside a tracked deletion or the old place of a tracked move, below stop."""
+    parent = el.getparent()
+    while parent is not None and parent is not stop:
+        if parent.tag == _DEL or (parent.tag == _MOVE_FROM and not ignored_move_from(parent)):
+            return True
+        parent = parent.getparent()
+    return False
+
+
+_DEL, _MOVE_FROM, _MOVE_TO = qn("w:del"), qn("w:moveFrom"), qn("w:moveTo")
+
+
+def ignored_move_from(el: etree._Element) -> bool:
+    """A w:moveFrom inside a w:moveTo, which Word ignores: it counts one
+    revision (the move-to), shows the text, keeps it on Accept All and drops
+    it on Reject All (measured in Word). A round trip through another editor
+    writes this shape for text added and then removed. Such text is
+    moved-in text, never text moved away."""
+    return el.tag == _MOVE_FROM and any(a.tag == _MOVE_TO for a in el.iterancestors())
 
 
 def _style_id(p: etree._Element) -> str | None:
@@ -101,14 +342,16 @@ def _outline_level_detected(
     """
     lvl = p.find(f"{qn('w:pPr')}/{qn('w:outlineLvl')}")
     if lvl is not None:
-        val = int(lvl.get(qn("w:val")))
+        snippet = paragraph_text(p)[:40]
+        val = _outline_val(lvl, f"The paragraph starting {snippet!r}")
         if 0 <= val <= 8:
             return val + 1, "outline_level"
         return None, None  # val 9 = explicit body text
     sid = _style_id(p)
     if sid:
-        if sid in _HEADING_STYLES:
-            return _HEADING_STYLES[sid], "heading_style"
+        headings = getattr(style_outline, "headings", _HEADING_STYLES)
+        if sid in headings:
+            return headings[sid], "heading_style"
         if sid in style_outline:
             return style_outline[sid], "outline_level"
     return None, None
@@ -125,7 +368,7 @@ def _style_outline_map(pkg: DocxPackage) -> dict[str, int]:
     carries outlineLvl inherits it, exactly as Word resolves the effective
     value). outlineLvl val 9 (explicit body text) yields no entry."""
     if not pkg.has_part("word/styles.xml"):
-        return {}
+        return _StyleOutline()
     direct: dict[str, int] = {}
     based_on: dict[str, str] = {}
     for style in pkg.root("word/styles.xml").findall(qn("w:style")):
@@ -136,7 +379,7 @@ def _style_outline_map(pkg: DocxPackage) -> dict[str, int]:
             continue
         lvl = style.find(f"{qn('w:pPr')}/{qn('w:outlineLvl')}")
         if lvl is not None:
-            direct[sid] = int(lvl.get(qn("w:val")))
+            direct[sid] = _outline_val(lvl, f"The style {sid!r} in word/styles.xml")
         base = style.find(qn("w:basedOn"))
         if base is not None and base.get(qn("w:val")):
             based_on[sid] = base.get(qn("w:val"))
@@ -151,47 +394,153 @@ def _style_outline_map(pkg: DocxPackage) -> dict[str, int]:
                     out[sid] = direct[cur] + 1
                 break  # val 9 = explicit body text: stops inheritance too
             cur = based_on.get(cur)
-    return out
+    from .styleident import heading_ids
+
+    res = _StyleOutline(out)
+    res.headings = heading_ids(pkg)
+    return res
 
 
 def body_items(pkg: DocxPackage) -> list[tuple[str, int, etree._Element]]:
-    """Document-order list of ('paragraph'|'table', type-scoped index, element)."""
+    """Document-order list of ('paragraph'|'table', type-scoped index, element)
+    for the blocks that are direct children of the body. A table's index is
+    its place among ALL the tables Word shows, so it skips the numbers of
+    tables inside block-level content controls (wrapped_tables lists those)."""
     items: list[tuple[str, int, etree._Element]] = []
     p_idx = t_idx = 0
+    w_p, w_tbl = qn("w:p"), qn("w:tbl")
+    from . import _flow
+
     for child in pkg.body():
-        tag = etree.QName(child).localname
-        if tag == "p":
+        # Word's own paragraphs and tables only: an element of a namespace
+        # the document declares ignorable (x:p, x:tbl) is not one, and
+        # counting it shifted every paragraph number after it.
+        if child.tag == w_p:
             items.append(("paragraph", p_idx, child))
             p_idx += 1
-        elif tag == "tbl":
+        elif child.tag == w_tbl:
             items.append(("table", t_idx, child))
             t_idx += 1
+        else:
+            # Tables count in document order, those Word shows inside a
+            # block-level content control, custom XML markup or a compatibility
+            # branch among them (Word's Tables collection numbers them so).
+            # They are not listed here, only counted: wrapped_tables has them.
+            content = _flow.inner(child)
+            if content is not None:
+                t_idx += sum(1 for _t in _flow.blocks(content, (w_tbl,)))
     return items
+
+
+def flow_items(pkg: DocxPackage) -> list[tuple[str, int | None, etree._Element, str | None]]:
+    """Every block Word shows in the body, in document order: (kind, index,
+    element, wrapper). Body-level paragraphs and tables carry the index
+    body_items gives them (the number edits address); a paragraph inside a
+    block-level content control, custom XML markup or the branch of an
+    mc:AlternateContent a current reader shows carries None, a table there
+    carries its number among all the tables (wrapped_tables), and wrapper
+    names what holds it ("content_control", "custom_xml" or
+    "alternate_content"; see ops/_flow.py)."""
+    from . import _flow
+
+    items: list[tuple[str, int | None, etree._Element, str | None]] = []
+    p_idx = t_idx = 0
+    for el, wrapper in _flow.blocks(pkg.body()):
+        kind = "paragraph" if el.tag == _P else "table"
+        if wrapper is not None:
+            if kind == "table":
+                items.append((kind, t_idx, el, _flow.KIND[wrapper.tag]))
+                t_idx += 1
+            else:
+                items.append((kind, None, el, _flow.KIND[wrapper.tag]))
+        elif kind == "paragraph":
+            items.append((kind, p_idx, el, None))
+            p_idx += 1
+        else:
+            items.append((kind, t_idx, el, None))
+            t_idx += 1
+    return items
+
+
+_P = qn("w:p")
 
 
 # ---------------------------------------------------------------- top-level API
 
 
+def embedded_fonts(pkg: DocxPackage) -> list[str]:
+    """Fonts whose data is embedded in the package (fontTable entries with
+    an embedRegular/Bold/Italic/BoldItalic relationship)."""
+    if not pkg.has_part("word/fontTable.xml"):
+        return []
+    out = []
+    for font in pkg.root("word/fontTable.xml").findall(qn("w:font")):
+        if any(font.find(qn(f"w:{tag}")) is not None for tag in
+               ("embedRegular", "embedBold", "embedItalic", "embedBoldItalic")):
+            out.append(font.get(qn("w:name")) or "")
+    return out
+
+
 def get_document_info(pkg: DocxPackage) -> dict:
-    paragraphs = tables = 0
+    paragraphs = 0
     for kind, _, _ in body_items(pkg):
         if kind == "paragraph":
             paragraphs += 1
-        else:
-            tables += 1
+    # every table Word shows, those inside a block-level content control too
+    tables = sum(1 for kind, _, _, _ in flow_items(pkg) if kind == "table")
     root = pkg.root()
     info = {
         "path": str(pkg.path),
         "paragraphs": paragraphs,
         "tables": tables,
-        "sections": len(root.findall(f".//{qn('w:sectPr')}")),
+        # a tracked page-setup change keeps the old setup as a w:sectPr
+        # inside w:sectPrChange; that one is not a section. The last section
+        # is there whether or not the body ends with its w:sectPr (Word
+        # counts one section in a bare package).
+        "sections": sum(1 for s in root.iter(qn("w:sectPr"))
+                        if s.getparent().tag == qn("w:pPr")) + 1,
         "footnotes": len(list_footnotes(pkg)),
         "endnotes": len(list_endnotes(pkg)),
         "comments": len(get_comments(pkg)),
         "revisions": revision_summary(pkg)["total"],
         "images": len(root.findall(f".//{qn('a:blip')}")),
-        "parts": pkg.part_names(),
+        "parts": [pkg.own_name(n) for n in pkg.part_names()],
     }
+    # the counts above are the body's; pictures and tables in the
+    # headers, footers and notes are counted beside them (a letterhead's
+    # logo used to report images: 0).
+    from .stories import story_parts
+
+    hf = story_parts(pkg, notes=False)
+    notes = [p for p in story_parts(pkg) if p not in hf]
+    for prefix, parts in (("header_footer", hf), ("note", notes)):
+        n_img = sum(len(pkg.root(p).findall(f".//{qn('a:blip')}")) for p in parts)
+        n_tbl = sum(len(pkg.root(p).findall(f".//{qn('w:tbl')}")) for p in parts)
+        if n_img:
+            info[f"{prefix}_images"] = n_img
+        if n_tbl:
+            info[f"{prefix}_tables"] = n_tbl
+    # Word's font-embedding switch, and the fonts already embedded.
+    info["track_revisions"] = False
+    if pkg.has_part("word/settings.xml"):
+        from .docsettings import on_off
+
+        settings = pkg.root("word/settings.xml")
+        # Word's Track Changes switch (the live route reports it too).
+        info["track_revisions"] = on_off(settings, "trackRevisions")
+        if on_off(settings, "embedTrueTypeFonts"):
+            info["embed_fonts"] = True
+            info["embed_fonts_subset"] = on_off(settings, "saveSubsetFonts")
+    embedded = embedded_fonts(pkg)
+    if embedded:
+        info["embedded_fonts"] = embedded
+    # what kind of Word file the package is, and a warning when its
+    # name says otherwise (Word refuses such a file).
+    from ..core import doctype as _doctype
+
+    info.update(_doctype.file_type_report(
+        {n: pkg.raw_part(n) for n in ("[Content_Types].xml", "_rels/.rels")
+         if pkg.has_part(n)}, pkg.path))
     if pkg.has_part("docProps/core.xml"):
         core = pkg.root("docProps/core.xml")
         for tag, key in (
@@ -205,6 +554,13 @@ def get_document_info(pkg: DocxPackage) -> dict:
             el = core.find(tag)
             if el is not None and el.text:
                 info[key] = el.text
+    # content Word imports when it opens the file (altChunk): where each is.
+    from .altchunks import NOTE as _ALT_NOTE, find_alt_chunks
+
+    chunks = find_alt_chunks(pkg)
+    if chunks:
+        info["alt_chunks"] = chunks
+        info["alt_chunks_note"] = _ALT_NOTE
     return info
 
 
@@ -368,7 +724,15 @@ def get_outline_report(
     found; when nothing is detected, a dict with an honest note plus flat
     structure counts instead of a bare empty list."""
     out = get_outline(pkg, detect_formatted=detect_formatted)
+    from .altchunks import NOTE as _ALT_NOTE, find_alt_chunks
+
+    chunks = find_alt_chunks(pkg)
     if out:
+        # Imported content (altChunk) may hold headings Word shows: listed as
+        # labeled extras (index and level None), as get_text lists them.
+        if chunks:
+            out = out + [{"paragraph_index": None, "level": None, "source": "alt_chunk", **c,
+                          "note": _ALT_NOTE} for c in chunks]
         return out
     n_paras = n_tables = n_words = 0
     for kind, _idx, el in body_items(pkg):
@@ -396,6 +760,7 @@ def get_outline_report(
             "tables": n_tables,
             "approx_words": n_words,
         },
+        **({"alt_chunks": chunks, "alt_chunks_note": _ALT_NOTE} if chunks else {}),
     }
 
 
@@ -437,8 +802,29 @@ def get_paragraphs(
     style_outline = _style_outline_map(pkg)
     default_style = default_paragraph_style(pkg)
     out = []
-    for kind, idx, el in body_items(pkg):
-        if kind != "paragraph" or idx < start or (end is not None and idx >= end):
+    # A paragraph inside a block-level content control (a table of contents,
+    # a caption list, a bibliography), custom XML markup or a compatibility
+    # branch is not body-addressable (index None) but must be READABLE, in
+    # its place. Only listed on a whole-document read: a slice request is
+    # about body indices, and the live layer behaves the same way.
+    whole = start == 0 and end is None
+    for kind, idx, el, wrapper in flow_items(pkg):
+        if kind != "paragraph":
+            continue
+        if idx is None:
+            if not (include_sdt and whole):
+                continue
+            text = paragraph_text(el)
+            if (contains is not None and contains not in text) or not text.strip():
+                continue
+            entry = {"index": None, "text": text}
+            if wrapper == "content_control":
+                entry["in_sdt"] = True
+            entry["inside"] = wrapper
+            entry["style"] = _style_id(el) or default_style
+            out.append(entry)
+            continue
+        if idx < start or (end is not None and idx >= end):
             continue
         text = paragraph_text(el)
         if contains is not None and contains not in text:
@@ -452,24 +838,6 @@ def get_paragraphs(
         if lvl is not None:
             entry["heading_level"] = lvl
         out.append(entry)
-    # Block-level SDT content (TOC, caption lists, gallery bibliographies)
-    # is not body-addressable (index None) but must be READABLE. Only listed
-    # on a whole-document read — a slice request is about body indices, and
-    # the live layer behaves the same way.
-    if include_sdt and start == 0 and end is None:
-        for sdt in pkg.body().iter(qn("w:sdt")):
-            content = sdt.find(qn("w:sdtContent"))
-            if content is None:
-                continue
-            for p in content.findall(qn("w:p")):
-                text = paragraph_text(p)
-                if contains is not None and contains not in text:
-                    continue
-                if not text.strip():
-                    continue
-                entry = {"index": None, "in_sdt": True, "text": text}
-                entry["style"] = _style_id(p) or default_style
-                out.append(entry)
     # Text-box content: clearly-labeled ADDITIONAL entries (source "textbox",
     # index None) read via ops/textboxes.py. Body paragraph indices are
     # unaffected by this flag; box_index is the address for set_textbox_text.
@@ -491,46 +859,88 @@ def get_paragraphs(
                     "text": text,
                 }
             )
+    # altChunks: labeled ADDITIONAL entries (source "alt_chunk",
+    # index None, no text) saying where Word imports content this server
+    # does not read. A whole-document read lists every one; a slice lists
+    # the body chunks that sit before one of its paragraphs.
+    from .altchunks import NOTE as _ALT_NOTE, find_alt_chunks
+
+    whole = start == 0 and end is None
+    for chunk in find_alt_chunks(pkg):
+        if not whole:
+            if chunk["where"] != "body":
+                continue
+            at = chunk.get("before_paragraph")
+            if at is None:
+                after = chunk.get("after_paragraph")
+                at = 0 if after is None else after + 1
+            if at < start or (end is not None and at >= end):
+                continue
+        out.append({"index": None, "source": "alt_chunk", "text": "", **chunk,
+                    "note": _ALT_NOTE})
     return out
 
 
 # -------------------------------------------------------------------- tables
 
 
-def _cell_info(tc: etree._Element) -> dict:
+def _cell_info(tc: etree._Element, where: str | None = None) -> dict:
     tcpr = tc.find(qn("w:tcPr"))
-    grid_span = 1
+    if where is None:
+        row = tc.getparent()
+        where = table_place(row.getparent() if row is not None else None)
+    span = grid_span(tcpr, where)
     vmerge = None
     if tcpr is not None:
-        gs = tcpr.find(qn("w:gridSpan"))
-        if gs is not None:
-            grid_span = int(gs.get(qn("w:val"), "1"))
         vm = tcpr.find(qn("w:vMerge"))
         if vm is not None:
             vmerge = vm.get(qn("w:val"), "continue")
-    text = "\n".join(
-        paragraph_text(p) for p in tc.findall(qn("w:p"))
-    )
-    return {"text": text, "grid_span": grid_span, "vmerge": vmerge}
+    from ._flow import cell_paragraphs
+
+    text = "\n".join(paragraph_text(p) for p in cell_paragraphs(tc))
+    return {"text": text, "grid_span": span, "vmerge": vmerge}
+
+
+def wrapped_tables(pkg: DocxPackage) -> list[tuple[int, etree._Element, str]]:
+    """(table number, element, wrapper) for each table Word shows inside a
+    block-level content control, custom XML markup or the branch of an
+    alternate-content block a current reader shows; the number is the one
+    body_items counts around it."""
+    return [(idx, el, wrapper) for kind, idx, el, wrapper in flow_items(pkg)
+            if kind == "table" and wrapper is not None]
+
+
+def table_element(pkg: DocxPackage, table_index: int) -> etree._Element | None:
+    """The table with this number among all the tables Word shows, or None."""
+    for kind, idx, el in body_items(pkg):
+        if kind == "table" and idx == table_index:
+            return el
+    for idx, el, _wrapper in wrapped_tables(pkg):
+        if idx == table_index:
+            return el
+    return None
 
 
 def get_table(pkg: DocxPackage, table_index: int) -> dict:
-    for kind, idx, el in body_items(pkg):
-        if kind == "table" and idx == table_index:
-            return _table_dict(el, table_index)
+    el = table_element(pkg, table_index)
+    if el is not None:
+        return _table_dict(el, table_index)
     from ..core.errors import TargetNotFound
 
-    raise TargetNotFound(f"no body-level table with index {table_index}")
+    raise TargetNotFound(f"no table with index {table_index}")
 
 
 def _table_dict(tbl: etree._Element, index: int) -> dict:
+    where = table_place(tbl)
     grid = [
-        int(gc.get(qn("w:w"), "0"))
+        twips(gc.get(qn("w:w")), where)
         for gc in tbl.findall(f"{qn('w:tblGrid')}/{qn('w:gridCol')}")
     ]
-    rows = []
-    for tr in tbl.findall(qn("w:tr")):
-        rows.append([_cell_info(tc) for tc in tr.findall(qn("w:tc"))])
+    from ._flow import cells, rows as table_rows
+
+    # rows and cells inside a content control (a repeating section) in
+    # their place, as Word shows them
+    rows = [[_cell_info(tc, where) for tc in cells(tr)] for tr in table_rows(tbl)]
     has_merges = any(
         c["grid_span"] > 1 or c["vmerge"] is not None for row in rows for c in row
     )
@@ -565,20 +975,24 @@ def compact_table(d: dict) -> dict:
 
 def list_tables(pkg: DocxPackage) -> list[dict]:
     out = []
-    for kind, idx, el in body_items(pkg):
+    # every table Word shows, in document order; one inside a block-level
+    # content control, custom XML markup or a compatibility branch says what
+    # holds it
+    for kind, idx, el, wrapper in flow_items(pkg):
         if kind != "table":
             continue
         d = _table_dict(el, idx)
         preview = [c["text"][:40] for c in d["cells"][0]] if d["cells"] else []
-        out.append(
-            {
-                "index": idx,
-                "rows": d["rows"],
-                "grid_columns": d["grid_columns"],
-                "has_merges": d["has_merges"],
-                "header_preview": preview,
-            }
-        )
+        entry = {
+            "index": idx,
+            "rows": d["rows"],
+            "grid_columns": d["grid_columns"],
+            "has_merges": d["has_merges"],
+            "header_preview": preview,
+        }
+        if wrapper is not None:
+            entry["inside"] = wrapper
+        out.append(entry)
     return out
 
 
@@ -665,7 +1079,9 @@ def get_comments(pkg: DocxPackage, *, author: str | None = None) -> list[dict]:
         e["reply_to"] = by_para.get(parent)
         e.pop("para_id", None)
     if author is not None:
-        out = [e for e in out if e["author"] == author]
+        from ..core.authorship import matches
+
+        out = [e for e in out if matches(e["author"], author)]
     return out
 
 
@@ -732,24 +1148,39 @@ _REVISION_TAGS = {
     "moveTo": "move_to",
     "cellIns": "cell_insertion",
     "cellDel": "cell_deletion",
+    # Word tracks these too, and Accept/Reject All resolves them; listing
+    # them keeps every count equal to Word's.
+    "trPrChange": "format_change_row",
+    "tcPrChange": "format_change_cell",
+    "tblPrExChange": "format_change_table_exceptions",
+    "tblGridChange": "format_change_table_grid",
+    "cellMerge": "cell_merge",
+    "numberingChange": "numbering_change",
 }
 
 
 def get_tracked_changes(pkg: DocxPackage, *, author: str | None = None) -> list[dict]:
+    from ..core.authorship import matches
+    from .stories import story_parts
+
     out = []
-    parts = ["word/document.xml"]
-    for extra in ("word/footnotes.xml", "word/endnotes.xml"):
-        if pkg.has_part(extra):
-            parts.append(extra)
+    # headers and footers hold tracked changes too; reading only the
+    # body and the notes left them out of every count and report.
+    parts = ["word/document.xml", *story_parts(pkg)]
+    # the help promised a paragraph location;
+    # body entries now carry the paragraph index (a table cell says so).
+    # The body elements stay referenced while their id()s are looked up.
+    _keepalive = [(el, idx) for kind, idx, el in body_items(pkg) if kind == "paragraph"]
+    body_idx = {id(el): idx for el, idx in _keepalive}
     for part in parts:
         for el in pkg.root(part).iter():
             local = etree.QName(el).localname
-            if local not in _REVISION_TAGS:
+            if local not in _REVISION_TAGS or ignored_move_from(el):
                 continue
             rev_author = el.get(qn("w:author"), "")
-            if author is not None and rev_author != author:
+            if author is not None and not matches(rev_author, author):
                 continue
-            if local == "ins":
+            if local in ("ins", "moveTo"):
                 text = "".join(run_text(r) for r in el.iter(qn("w:r")))
             elif local in ("del", "moveFrom"):
                 text = "".join(
@@ -764,9 +1195,25 @@ def get_tracked_changes(pkg: DocxPackage, *, author: str | None = None) -> list[
                     "date": el.get(qn("w:date"), ""),
                     "text": text,
                     "part": part,
+                    **_revision_place(el, part, body_idx),
                 }
             )
+    del _keepalive
     return out
+
+
+def _revision_place(el, part: str, body_idx: dict) -> dict:
+    if part != "word/document.xml":
+        return {}
+    node = el
+    while node is not None and node.tag != qn("w:p"):
+        node = node.getparent()
+    if node is None:
+        return {}
+    idx = body_idx.get(id(node))
+    if idx is not None:
+        return {"paragraph": idx}
+    return {"location": "table cell"} if any(a.tag == qn("w:tc") for a in node.iterancestors()) else {}
 
 
 def revision_summary(pkg: DocxPackage) -> dict:
@@ -856,10 +1303,34 @@ def _style_paragraph_formatting(ppr: etree._Element | None) -> dict:
     return fmt
 
 
-def _style_character_formatting(rpr: etree._Element | None) -> dict:
-    """A style's EXPLICIT run formatting, in the exact shape define_style's
-    character_formatting parameter accepts. Theme font/color references have
-    no concrete file-local value and are omitted rather than guessed."""
+def theme_fonts(pkg: DocxPackage) -> dict[str, str]:
+    """{"major": typeface, "minor": typeface} (Latin) from the theme part,
+    for resolving w:asciiTheme / w:hAnsiTheme to the font Word shows."""
+    out: dict[str, str] = {}
+    part = "word/theme/theme1.xml"
+    rels = pkg.find_part("word/_rels/document.xml.rels")
+    if rels is not None:
+        for rel in pkg.root(rels):
+            if (rel.get("Type") or "").endswith("/theme") and rel.get("Target"):
+                part = pkg.target_part("word/document.xml", rel.get("Target"))
+    if part is None or not pkg.has_part(part):
+        return out
+    a = "http://schemas.openxmlformats.org/drawingml/2006/main"
+    root = pkg.root(part)
+    for kind in ("major", "minor"):
+        latin = root.find(f".//{{{a}}}{kind}Font/{{{a}}}latin")
+        if latin is not None and latin.get("typeface"):
+            out[kind] = latin.get("typeface")
+    return out
+
+
+def _style_character_formatting(rpr: etree._Element | None,
+                                themes: dict[str, str] | None = None) -> dict:
+    """A style's run formatting, in the exact shape define_style's
+    character_formatting parameter accepts. font is the font Word shows: a
+    theme font attribute wins over a named one there, so it is
+    resolved through the theme when one is set; theme colours keep their
+    stored value."""
     if rpr is None:
         return {}
     fmt: dict = {}
@@ -877,7 +1348,12 @@ def _style_character_formatting(rpr: etree._Element | None) -> dict:
     rfonts = rpr.find(qn("w:rFonts"))
     if rfonts is not None:
         name = rfonts.get(qn("w:ascii"))
-        if name:
+        theme = rfonts.get(qn("w:asciiTheme"))
+        if theme:
+            resolved = (themes or {}).get("major" if theme.startswith("major") else "minor")
+            if resolved:
+                fmt["font"] = resolved
+        elif name:
             fmt["font"] = name
     sz = rpr.find(qn("w:sz"))
     if sz is not None and sz.get(qn("w:val")):
@@ -918,6 +1394,7 @@ def list_styles(pkg: DocxPackage) -> list[dict]:
     if not pkg.has_part("word/styles.xml"):
         return []
     out = []
+    themes = theme_fonts(pkg)
     for style in pkg.root("word/styles.xml").findall(qn("w:style")):
         name_el = style.find(qn("w:name"))
         based_el = style.find(qn("w:basedOn"))
@@ -933,7 +1410,7 @@ def list_styles(pkg: DocxPackage) -> list[dict]:
         pf = _style_paragraph_formatting(style.find(qn("w:pPr")))
         if pf:
             entry["paragraph_formatting"] = pf
-        cf = _style_character_formatting(style.find(qn("w:rPr")))
+        cf = _style_character_formatting(style.find(qn("w:rPr")), themes)
         if cf:
             entry["character_formatting"] = cf
         out.append(entry)
@@ -975,7 +1452,7 @@ def find_text(
         ]
         return entry
 
-    for kind, idx, el in body_items(pkg):
+    for kind, idx, el, wrapper in flow_items(pkg):
         if kind == "paragraph":
             text = paragraph_text(el)
             spans = (
@@ -983,13 +1460,20 @@ def find_text(
                 if pattern
                 else _literal_spans(text, query)
             )
+            where = {"paragraph_index": idx}
+            if wrapper is not None:
+                # shown by Word, not addressable by index: a search
+                # selector reaches it
+                where["inside"] = wrapper
             for start, end in spans:
-                matches.append(_hit({"paragraph_index": idx}, text, start, end))
+                matches.append(_hit(where, text, start, end))
         else:
-            for r_i, tr in enumerate(el.findall(qn("w:tr"))):
-                for c_i, tc in enumerate(tr.findall(qn("w:tc"))):
+            from ._flow import cell_paragraphs, cells, rows as table_rows
+
+            for r_i, tr in enumerate(table_rows(el)):
+                for c_i, tc in enumerate(cells(tr)):
                     cell_text = "\n".join(
-                        paragraph_text(p) for p in tc.findall(qn("w:p"))
+                        paragraph_text(p) for p in cell_paragraphs(tc)
                     )
                     spans = (
                         [
@@ -1006,6 +1490,7 @@ def find_text(
                                     "table_index": idx,
                                     "row": r_i,
                                     "cell": c_i,
+                                    **({"inside": wrapper} if wrapper else {}),
                                 },
                                 cell_text, start, end,
                             )

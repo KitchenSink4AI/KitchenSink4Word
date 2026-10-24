@@ -1,4 +1,4 @@
-"""API-review absorptions.
+"""v1.6 scope item 5: API-review absorptions.
 
 Covers: get_workflows (including the every-named-tool-exists registry
 assertion), detect_citation_system (single system, split-brain, plain-text
@@ -79,6 +79,7 @@ def test_workflows_listing_names_all_tasks():
         "live-editing",
         "comment-partner",
         "migrate-from-v1",
+        "migrate-from-v2",
         "bulk-edit",
         # multi-file academic assembly
         "merge-chapters",
@@ -97,31 +98,40 @@ def test_workflows_unknown_task_refused():
 def test_workflows_task_shape_and_heavy_editing_pattern():
     out = wf.get_workflows("heavy-editing")
     assert out["task"] == "heavy-editing"
-    tools = [s["tool"] for s in out["steps"]]
-    assert tools[0] == "copy_document"  # tester-recommended DTG-copy pattern
+    ops = [s["op"] for s in out["steps"]]
+    assert ops[0] == "copy_document"  # tester-recommended DTG-copy pattern
+    assert out["steps"][0]["tool"] == "word_document"  # family surface: tool + op
     for step in out["steps"]:
-        assert step["why"], f"step {step['tool']} lacks a why"
+        assert step["why"], f"step {step['op']} lacks a why"
     assert any("open in Word" in n for n in out["notes"])
 
 
 def test_every_workflow_tool_exists_in_registry():
-    """Every tool named in any workflow step must be registered on the
-    server (with the absorptions snippet loaded, since some steps name the
-    new tools)."""
-    import asyncio
-    import inspect
+    """Every op named in any workflow step must be a registered op, and the
+    served step names the tool that holds it (a recipe can be called
+    exactly as written; no step names a pack or enable_tools)."""
+    import json
 
-    res = srv.mcp.list_tools()
-    if inspect.iscoroutine(res):
-        res = asyncio.run(res)
-    registered = {getattr(t, "name", None) or t["name"] for t in res}
-    referenced = {
-        step["tool"]
-        for wfd in wf.WORKFLOWS.values()
-        for step in wfd["steps"]
-    }
-    missing = referenced - registered - wf.PENDING_TOOLS
-    assert not missing, f"workflow steps name unregistered tools: {missing}"
+    from word_mcp import registry
+    from word_mcp.surface.groups import GROUPS
+
+    registered = set(registry.public_ops())
+    for task in wf.WORKFLOWS:
+        out = wf.get_workflows(task)
+        for step in out["steps"]:
+            assert step["op"] in registered or step["op"] in wf.PENDING_TOOLS, step
+            assert step["op"] in GROUPS[step["tool"]], step
+        # migrate-from-v2 lists every released 2.2.1 name; the
+        # two removed ones appear only as map rows with no tool and no op.
+        shown = {**out, "map": [r for r in out.get("map", []) if r["op"] is not None]}
+        for row in out.get("map", []):
+            if row["op"] is None:
+                assert row["old"] in wf.REMOVED_IN_V3 and row["tool"] is None, row
+        text = json.dumps(shown).lower()
+        assert "enable_tools" not in text and "packs_required" not in text, task
+        assert not any(w in text for w in (" pack ", " packs ", "pack.", "packs.")), task
+    index = json.dumps(wf.get_workflows()).lower()
+    assert "enable_tools" not in index and "pack" not in index
 
 
 # ------------------------------------------------------ detect_citation_system

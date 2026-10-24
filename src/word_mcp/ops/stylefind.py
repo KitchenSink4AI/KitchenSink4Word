@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from lxml import etree
 
+from ..core import authorship as _authorship
 from ..core.errors import WordMcpError
 from ..core.package import DocxPackage, qn
 from . import _runmap
@@ -411,6 +412,8 @@ def replace_formatted(
     scope: str = "body",
     regex: bool = False,
     max_replacements: int | None = None,
+    track: bool = False,
+    author: str | None = None,
 ) -> dict:
     """Replace text ONLY inside stretches carrying the given EFFECTIVE
     formatting — the mutation twin of find_formatted, sharing its resolution
@@ -433,6 +436,7 @@ def replace_formatted(
     value is a theme reference are skipped, not guessed, and counted in
     unresolved_theme_runs. max_replacements is a blast-radius guard: over the
     limit, NOTHING is replaced and the error reports the count."""
+    author = _authorship.for_file(author)  # the user default
     crit = _normalize(formatting)
     if regex:
         raise WordMcpError(
@@ -505,7 +509,17 @@ def replace_formatted(
         )
         # Right-to-left so earlier offsets stay valid within one snapshot.
         for start, end, via in reversed(spans):
-            _runmap.replace_range(p, segments, start, end, replace)
+            if track:
+                # the user edits with Track Changes on; a formatted
+                # replace records the change like the plain one does.
+                from . import _tracked
+
+                rid = _tracked.next_rev_id(pkg.root(part))
+                _tracked.tracked_replace_range(
+                    p, start, end, replace, author=author, rev_id=rid,
+                    date=_tracked.now_iso())
+            else:
+                _runmap.replace_range(p, segments, start, end, replace)
         dirty_parts.add(part)
         for start, end, via in spans:
             if len(details) >= _MAX_MATCHES:

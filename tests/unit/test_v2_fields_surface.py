@@ -1,9 +1,10 @@
-"""v2 surface: bookmarks, hyperlinks, captions, plus their delete_element
-branches.
+"""The v2 surface for bookmarks, hyperlinks, captions (2.7 slice) plus their
+delete_element branches.
 
 insert_bookmark / insert_hyperlink / insert_caption and delete_element types
 bookmark / hyperlink / caption. Ops-level coverage stays in
-tests/unit/test_fields.py and tests/unit/test_v2_delete_ops.py.
+tests/unit/test_fields.py and tests/unit/test_v2_delete_ops.py. The original
+v1 test file is untouched.
 """
 
 from pathlib import Path
@@ -18,7 +19,7 @@ from word_mcp.ops import fields
 
 pytestmark = pytest.mark.skipif(
     not hasattr(srv, "insert_bookmark"),
-    reason="v2 surface not registered",
+    reason="v2 surface not yet registered",
 )
 
 
@@ -44,7 +45,7 @@ def body_text(path) -> str:
 
 def test_bookmark_insert_then_delete_element(tmp_path):
     f = fresh(tmp_path)
-    assert ok(srv.insert_bookmark(f, name="mark_a", anchor_text="Beta"))
+    assert ok(srv.insert_bookmark(f, name="mark_a", at_text="Beta"))
     assert [
         b["name"] for b in fields.list_bookmarks(DocxPackage(f))
     ] == ["mark_a"]
@@ -68,7 +69,7 @@ def test_hyperlink_insert_then_delete_by_url(tmp_path):
     f = fresh(tmp_path)
     assert ok(
         srv.insert_hyperlink(
-            f, anchor_text="Alpha", url="https://one.example"
+            f, at_text="Alpha", url="https://one.example"
         )
     )
     r = srv.delete_element(f, type="hyperlink", id="https://one.example")
@@ -81,10 +82,10 @@ def test_hyperlink_insert_then_delete_by_url(tmp_path):
 def test_hyperlink_ambiguous_delete_refuses_with_matches(tmp_path):
     f = fresh(tmp_path)
     srv.insert_hyperlink(
-        f, anchor_text="paragraph", occurrence=1, url="https://one.example"
+        f, at_text="paragraph", occurrence=1, url="https://one.example"
     )
     srv.insert_hyperlink(
-        f, anchor_text="paragraph", occurrence=2, url="https://two.example"
+        f, at_text="paragraph", occurrence=2, url="https://two.example"
     )
     with pytest.raises(AmbiguousTarget) as exc_info:
         srv.delete_element(

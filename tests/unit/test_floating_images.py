@@ -29,8 +29,9 @@ from lxml import etree
 from word_mcp.core.errors import TargetNotFound, UnsupportedStructure, WordMcpError
 from word_mcp.core.package import DocxPackage, qn
 from word_mcp.ops import media
+from make_corpus import corpus_dir
 
-CORPUS = Path(__file__).resolve().parents[1] / "corpus"
+CORPUS = corpus_dir()  # this session's synthetic corpus (tests/make_corpus.py)
 
 _WP = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
 _A = "http://schemas.openxmlformats.org/drawingml/2006/main"

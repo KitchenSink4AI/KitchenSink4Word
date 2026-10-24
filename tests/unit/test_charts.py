@@ -636,7 +636,7 @@ def test_update_roundtrip_on_own_chart(tmp_path):
     assert _f_text(sers[1].find(f"{{{C}}}val")) == "Sheet1!$C$2:$C$5"
     n, names = _cache_values(sers[0].find(f"{{{C}}}tx"))
     assert names == ["North"]
-    # Workbook rebuilt with the new data.
+    # The embedded workbook was rebuilt from the new data.
     cells = _sheet_cells(f, "word/embeddings/Microsoft_Excel_Worksheet1.xlsx")
     assert cells["A5"] == "Four" and cells["C5"] == "8"
     assert cells["B1"] == "North" and cells["C1"] == "South"

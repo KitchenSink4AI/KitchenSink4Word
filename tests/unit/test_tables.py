@@ -4,7 +4,6 @@ corpus document.
 
 import shutil
 import time
-from pathlib import Path
 
 import pytest
 from docx import Document
@@ -12,8 +11,9 @@ from docx import Document
 from word_mcp.core.errors import TargetNotFound, WordMcpError
 from word_mcp.core.package import DocxPackage
 from word_mcp.ops import read, tables as tb, text as t
+from make_corpus import corpus_dir
 
-CORPUS = Path(__file__).resolve().parents[1] / "corpus"
+CORPUS = corpus_dir()  # this session's synthetic corpus (tests/make_corpus.py)
 
 
 @pytest.fixture
@@ -272,7 +272,7 @@ def test_misaligned_merge_refused(fresh):
 # ------------------------------------------------------- real many_tables tables
 
 
-def test_codebook_all_tables_survive_column_ops(many_tables):
+def test_many_tables_all_survive_column_ops(many_tables):
     """Column round-trip on every many_tables table: insert one, delete it,
     content identical afterward."""
     pkg = DocxPackage(many_tables)
@@ -295,7 +295,7 @@ def test_codebook_all_tables_survive_column_ops(many_tables):
         ] == [[c["text"] for c in row] for row in before[i]["cells"]]
 
 
-def test_codebook_create_and_delete_table(many_tables):
+def test_many_tables_create_and_delete_table(many_tables):
     pkg = DocxPackage(many_tables)
     n = len(read.list_tables(pkg))
     tb.create_table(

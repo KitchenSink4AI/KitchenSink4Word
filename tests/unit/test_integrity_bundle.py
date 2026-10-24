@@ -89,7 +89,7 @@ def test_valid_cross_reference_ok(tmp_path):
         tmp_path,
         ["The growth plan shows change over time.", "See the later section."],
     )
-    srv.insert_bookmark(path, "GrowthPlan", anchor_text="growth plan", backup=False)
+    srv.insert_bookmark(path, "GrowthPlan", at_text="growth plan", backup=False)
     srv.insert_cross_reference(
         path, to_bookmark="GrowthPlan", kind="page",
         location={"search": {"text": "See the later"}}, backup=False,
@@ -108,7 +108,7 @@ def test_broken_cross_reference_detected(tmp_path):
         tmp_path,
         ["The growth plan shows change over time.", "See the later section."],
     )
-    srv.insert_bookmark(path, "GrowthPlan", anchor_text="growth plan", backup=False)
+    srv.insert_bookmark(path, "GrowthPlan", at_text="growth plan", backup=False)
     srv.insert_cross_reference(
         path, to_bookmark="GrowthPlan", kind="page",
         location={"search": {"text": "See the later"}}, backup=False,
@@ -131,7 +131,7 @@ def test_broken_cross_reference_detected(tmp_path):
 
 def test_unreferenced_bookmark_reported(tmp_path):
     path = make_doc(tmp_path, ["The growth plan shows change over time."])
-    srv.insert_bookmark(path, "Orphan", anchor_text="growth plan", backup=False)
+    srv.insert_bookmark(path, "Orphan", at_text="growth plan", backup=False)
     rep = integrity.validate_cross_references(DocxPackage(path))
     assert rep["ok"] is True  # informational, not an error
     assert any(b["name"] == "Orphan" for b in rep["unreferenced_bookmarks"])
@@ -149,7 +149,7 @@ def test_textual_reference_unverified_then_verified(tmp_path):
 
     # Add a Figure caption and simulate Word computing its number as 3.
     srv.insert_caption(
-        path, text="Trend over time", after_anchor="Results follow",
+        path, text="Trend over time", after_text="Results follow",
         label="Figure", backup=False,
     )
     _set_seq_placeholder(path, "3")
@@ -187,7 +187,7 @@ def test_missing_image_caption_then_resolved(tmp_path):
 
     # Caption lands between the text and the image -> adjacent to the image.
     srv.insert_caption(
-        path, text="A diagram", after_anchor="Diagram below", label="Figure",
+        path, text="A diagram", after_text="Diagram below", label="Figure",
         backup=False,
     )
     rep2 = integrity.validate_captions(DocxPackage(path))
@@ -373,7 +373,7 @@ def test_reference_field_integrity_check(tmp_path):
 def test_reference_field_integrity_clean_doc(tmp_path):
     # Non-manager fields (a PAGEREF cross-reference) must not trip the check.
     path = make_doc(tmp_path, ["The growth plan target.", "See the target."])
-    srv.insert_bookmark(path, "Target", anchor_text="growth plan", backup=False)
+    srv.insert_bookmark(path, "Target", at_text="growth plan", backup=False)
     srv.insert_cross_reference(
         path, to_bookmark="Target", kind="page",
         location={"search": {"text": "See the target"}}, backup=False,

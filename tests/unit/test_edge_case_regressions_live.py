@@ -1,4 +1,8 @@
-"""Regressions for edge-case findings (live-marked tests need Word)."""
+"""Regressions for edge cases found by stress testing live editing.
+
+apply_style takes range arguments here, and format_text takes a single-paragraph
+range in place of paragraph_index.
+"""
 
 import pytest
 
@@ -26,7 +30,7 @@ def _table_doc(tmp_path, name="t.docx"):
     return str(path)
 
 
-def test_file_set_cells_refuses_vmerge_continuation(tmp_path):
+def test_f5_file_set_cells_refuses_vmerge_continuation(tmp_path):
     path = _table_doc(tmp_path)
     srv.modify_table_structure(
         str(path), 0, action="merge",
@@ -46,7 +50,7 @@ def test_file_set_cells_refuses_vmerge_continuation(tmp_path):
     assert r["cells_written"] == 1
 
 
-def test_file_find_text_refuses_empty_and_empty_matching(tmp_path):
+def test_f6_file_find_text_refuses_empty_and_empty_matching(tmp_path):
     path = tmp_path / "f.docx"
     srv.create_document(str(path))
     srv.insert_paragraphs(str(path), [{"text": "abc"}],
@@ -57,7 +61,7 @@ def test_file_find_text_refuses_empty_and_empty_matching(tmp_path):
         srv.find_text(str(path), "z*", regex=True, live="off")
 
 
-def test_file_get_text_slice_excludes_sdt(tmp_path):
+def test_f7_file_get_text_slice_excludes_sdt(tmp_path):
     path = tmp_path / "s.docx"
     srv.create_document(str(path))
     srv.insert_paragraphs(
@@ -103,7 +107,7 @@ def live_doc(tmp_path):
 
 @live_mark
 @needs_word
-def test_inactive_document_reports_ungrouped(live_doc, tmp_path):
+def test_f1_inactive_document_reports_ungrouped(live_doc, tmp_path):
     """With a second doc ACTIVE, edits on the background doc must report
     undo_grouped=false (Word can only group into the active document)."""
     import pythoncom
@@ -118,7 +122,7 @@ def test_inactive_document_reports_ungrouped(live_doc, tmp_path):
         r = srv.search_and_replace(
             live_doc, [{"find": "qbert", "replace": "QBERT"}], live="force"
         )
-        assert r["total"] == 8  # file-mode key
+        assert r["total"] == 8  # L7 parity: file-mode key
         assert r["undo_grouped"] is False
         assert "undo_note" in r
         srv.search_and_replace(
@@ -137,7 +141,7 @@ def test_inactive_document_reports_ungrouped(live_doc, tmp_path):
 
 @live_mark
 @needs_word
-def test_active_document_still_groups(live_doc):
+def test_f1_active_document_still_groups(live_doc):
     r = srv.search_and_replace(
         live_doc, [{"find": "qbert", "replace": "QBERT"}], live="force"
     )
@@ -153,7 +157,7 @@ def test_active_document_still_groups(live_doc):
 
 @live_mark
 @needs_word
-def test_zero_length_regex_refused_live(live_doc):
+def test_f2_zero_length_regex_refused_live(live_doc):
     before = [p["text"] for p in srv.get_text(live_doc)]
     with pytest.raises(WordMcpError, match="empty string"):
         srv.search_and_replace(
@@ -166,7 +170,7 @@ def test_zero_length_regex_refused_live(live_doc):
 
 @live_mark
 @needs_word
-def test_enforced_tracking_uses_deletion_counter(live_doc):
+def test_f4_enforced_tracking_uses_deletion_counter(live_doc):
     srv.live_set_track_changes(live_doc, True)
     try:
         r = srv.search_and_replace(
@@ -186,7 +190,7 @@ def test_enforced_tracking_uses_deletion_counter(live_doc):
 
 @live_mark
 @needs_word
-def test_live_format_text_extended_keys(live_doc):
+def test_f9_live_format_text_extended_keys(live_doc):
     r = srv.format_text(
         live_doc,
         {"small_caps": True, "char_spacing_pt": 1.5},

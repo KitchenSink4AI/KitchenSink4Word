@@ -15,12 +15,11 @@ Severity model: "error" = will render broken or lose content in Word;
 
 from __future__ import annotations
 
-import posixpath
 import re
 
 from lxml import etree
 
-from ..core.package import DocxPackage, qn
+from ..core.package import DocxPackage, qn, rels_source, resolve_target
 
 _CT_NS = "http://schemas.openxmlformats.org/package/2006/content-types"
 _REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
@@ -43,13 +42,11 @@ def _story_parts(pkg: DocxPackage) -> list[str]:
     return parts
 
 
-def _resolve_rel_target(rels_part: str, target: str) -> str:
-    """Resolve a relationship Target to a package part name."""
-    if target.startswith("/"):
-        return posixpath.normpath(target[1:])
-    # word/_rels/document.xml.rels -> base dir "word"; _rels/.rels -> ""
-    base = posixpath.dirname(posixpath.dirname(rels_part))
-    return posixpath.normpath(posixpath.join(base, target) if base else target)
+def _resolve_rel_target(pkg: DocxPackage, rels_part: str, target: str) -> str:
+    """The part a relationship Target names: the package's own name for it,
+    else the resolved name (core.package.resolve_target)."""
+    name = resolve_target(rels_source(rels_part) or "", target)
+    return pkg.find_part(name) or name
 
 
 def _part_rels_name(part: str) -> str:
@@ -67,8 +64,15 @@ def diagnose_document(pkg: DocxPackage) -> dict:
     def add(category: str, severity: str, detail: str, location: str | None = None):
         entry = {"category": category, "severity": severity, "detail": detail}
         if location:
-            entry["location"] = location
+            # the part's name in the file (core.partview)
+            entry["location"] = pkg.own_name(location)
         problems.append(entry)
+
+    if pkg.is_strict():
+        # Word opens a Strict Open XML file; this server cannot look inside
+        # it, so the report says so rather than a list of failed checks
+        add("strict_format", "warning", pkg.strict_refusal())
+        return {"ok": True, "problems": problems, "info": info}
 
     # Checks whose FAILURE means the document itself is broken (a check
     # that cannot even parse document.xml is not a tooling hiccup — it is
@@ -111,6 +115,27 @@ def diagnose_document(pkg: DocxPackage) -> dict:
                     name,
                 )
 
+    # ------------------------------ file type against the name
+    def check_file_type():
+        from ..core import doctype as _doctype
+
+        parts = {n: pkg.raw_part(n) for n in ("[Content_Types].xml", "_rels/.rels")
+                 if pkg.has_part(n)}
+        report = _doctype.file_type_report(parts, pkg.path)
+        info["file_type"] = report["file_type"]
+        mismatch = report.get("file_type_mismatch")
+        if mismatch:
+            add(
+                "file_type_mismatch",
+                "error",
+                f"the file is named {mismatch['extension']} "
+                f"({mismatch['extension_means']}) but the package is a "
+                f"{mismatch['package_is']}, so Word refuses to open it. Any "
+                "edit through this server rewrites it as the named kind; "
+                "copy_document to the matching extension also fixes it.",
+                "[Content_Types].xml",
+            )
+
     # -------------------------------------- relationships: dangling + orphan
     referenced_parts: set[str] = set()
 
@@ -122,7 +147,7 @@ def diagnose_document(pkg: DocxPackage) -> dict:
                 if rel.get("TargetMode") == "External":
                     continue
                 target = rel.get("Target") or ""
-                resolved = _resolve_rel_target(rels_part, target)
+                resolved = _resolve_rel_target(pkg, rels_part, target)
                 referenced_parts.add(resolved)
                 if not pkg.has_part(resolved):
                     add(
@@ -286,6 +311,16 @@ def diagnose_document(pkg: DocxPackage) -> dict:
                     part,
                 )
 
+    # ------------------------------- shapes Word refuses to open at all
+    def check_word_refuses():
+        # well-formed XML that Word nevertheless refuses ("The file appears
+        # to be corrupted"); each shape measured in Word (core.wordrefuses)
+        from ..core import wordrefuses
+
+        for part in _story_parts(pkg):
+            for found in wordrefuses.findings(pkg.root(part)):
+                add("word_refuses", "error", found["detail"], part)
+
     # ------------------------------------------------- bookmark pairing
     def check_bookmarks():
         names_seen: dict[str, int] = {}
@@ -423,7 +458,7 @@ def diagnose_document(pkg: DocxPackage) -> dict:
                         part,
                     )
                 elif rel.get("TargetMode") != "External":
-                    target = _resolve_rel_target(rels_part, rel.get("Target") or "")
+                    target = _resolve_rel_target(pkg, rels_part, rel.get("Target") or "")
                     if not pkg.has_part(target):
                         add(
                             "images",
@@ -463,6 +498,7 @@ def diagnose_document(pkg: DocxPackage) -> dict:
         }
 
     run("content_types", check_content_types)
+    run("file_type", check_file_type)
     run("relationships", check_relationships)
     run("orphan_parts", check_orphan_parts)
     run("fields", check_fields)
@@ -470,6 +506,7 @@ def diagnose_document(pkg: DocxPackage) -> dict:
     run("styles", check_styles)
     run("numbering", check_numbering)
     run("sdt", check_sdt)
+    run("word_refuses", check_word_refuses)
     run("table_merges", check_table_merges)
     run("bookmarks", check_bookmarks)
     run("revision_ids", check_revision_ids)

@@ -2,7 +2,7 @@
 
 Documents are built with the server-layer functions (decorated tools are
 plain functions); equations are exercised through the ops module. The gate
-cases mirror the research fidelity table. The Word round-trip test is
+cases mirror the v1.5 research fidelity table. The Word round-trip test is
 marked live and skips where Word is unavailable; it spawns and quits its own
 invisible instance.
 """

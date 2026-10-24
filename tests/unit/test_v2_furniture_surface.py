@@ -1,13 +1,18 @@
-"""v2 surface: structure/breaks/sections, headers/footers/page furniture,
-images, watermark and protection.
+"""The v2 surface for structure/breaks/sections (2.5),
+headers/footers/page furniture (2.6), images (2.7 slice), watermark and
+protection (2.14).
 
-Exercises insert_break, set_section_properties, insert_list, set_header_footer,
-set_page_numbers, insert_image, set_image, export_images,
-delete_element(type:"image"), set_watermark,
+Exercises the RENAMED/MERGED server surface:
+insert_break, set_section_properties
+absorption, insert_list, set_header_footer, set_page_numbers, insert_image,
+set_image, export_images, delete_element(type:"image"), set_watermark,
 set_document_protection(protection:"none").
 
-Assertions target reparsed document state, not envelope internals. The ops
-layer beneath stays covered by tests/unit/test_furniture_toc_media.py.
+Runs against the registered v2 tools; the
+ops layer beneath is unchanged and stays covered by tests/unit. Assertions
+target reparsed document state, not envelope internals, so envelope
+finalization does not churn this file. Original v1 test file untouched at
+tests/unit/test_furniture_toc_media.py.
 """
 
 import struct
@@ -23,7 +28,7 @@ from word_mcp.core.package import DocxPackage, qn
 
 pytestmark = pytest.mark.skipif(
     not hasattr(srv, "insert_break"),
-    reason="v2 surface not registered",
+    reason="v2 surface not yet registered",
 )
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
@@ -199,7 +204,7 @@ def test_set_page_numbers_needs_position_or_format(tmp_path):
         srv.set_page_numbers(f)
 
 
-# ------------------------------------------------ images
+# ------------------------------------------------ 2.7 images
 
 
 def test_image_lifecycle_insert_set_export_delete(tmp_path):
@@ -269,13 +274,16 @@ def test_protection_set_and_none(tmp_path):
     f = fresh(tmp_path)
     assert ok(srv.set_document_protection(f, protection="readOnly"))
     state = srv.get_protection(f)
-    assert state["protected"] is True and state["edit"] == "readOnly"
+    assert state["protected"] is True and state["edit"] == "read_only"
     assert ok(srv.set_document_protection(f, protection="none"))
     state2 = srv.get_protection(f)
     assert state2["protected"] is False
 
 
 def test_protection_none_with_password_refuses(tmp_path):
+    # password is now the restriction's own password,
+    # needed to lift a restriction set with one; a wrong one refuses.
     f = fresh(tmp_path)
+    srv.set_document_protection(f, protection="read_only", password="y")
     with pytest.raises(WordMcpError):
         srv.set_document_protection(f, protection="none", password="x")

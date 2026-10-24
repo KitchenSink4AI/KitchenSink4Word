@@ -1,6 +1,6 @@
 """Word-native bibliography: sources, CITATION fields, BIBLIOGRAPHY field.
 
-Ground truth (verified against Word 365):
+Ground truth (research/20260827_v12, topic 1, verified against Word 365):
 - Sources live in customXml/itemN.xml (b:Sources) + itemPropsN.xml declaring
   the bibliography schemaRef; wired by a customXml relationship. NOT a
   dedicated part.
@@ -20,7 +20,7 @@ import uuid
 from lxml import etree
 
 from ..core.errors import TargetNotFound, WordMcpError
-from ..core.package import DocxPackage, qn
+from ..core.package import DocxPackage, part_rels_name, qn
 from . import _runmap
 
 _B = "http://schemas.openxmlformats.org/officeDocument/2006/bibliography"
@@ -87,17 +87,19 @@ def _find_store(pkg: DocxPackage) -> str | None:
     for rel in pkg.root(rels_part):
         if rel.get("Type") != _CUSTOMXML_REL:
             continue
-        target = rel.get("Target", "")
-        item_part = target.replace("../", "")
-        item_rels = (
-            f"customXml/_rels/{item_part.rsplit('/', 1)[-1]}.rels"
-        )
-        if not pkg.has_part(item_rels):
+        item_part = pkg.target_part("word/document.xml", rel.get("Target"))
+        item_rels = pkg.find_part(part_rels_name(item_part)) if item_part else None
+        if item_rels is None:
+            # another editor (a LibreOffice round trip) drops the item's own
+            # relationships; the item is still the source list when its root
+            # is b:Sources, and Word finds it
+            if item_part is not None and etree.QName(pkg.root(item_part)) == etree.QName(_B, "Sources"):
+                return item_part
             continue
         for r2 in pkg.root(item_rels):
             if r2.get("Type") == _PROPS_REL:
-                props_part = "customXml/" + r2.get("Target")
-                if pkg.has_part(props_part):
+                props_part = pkg.target_part(item_part, r2.get("Target"))
+                if props_part is not None:
                     props = pkg.root(props_part)
                     for ref in props.iter(f"{{{_DS}}}schemaRef"):
                         if ref.get(f"{{{_DS}}}uri") == _B:
@@ -125,7 +127,7 @@ def _ensure_store(pkg: DocxPackage, *, style: str = "APA") -> str:
         return existing
 
     n = 1
-    while pkg.has_part(f"customXml/item{n}.xml"):
+    while pkg.find_part(f"customXml/item{n}.xml") is not None:  # free ignoring case
         n += 1
     item_part = f"customXml/item{n}.xml"
     props_part = f"customXml/itemProps{n}.xml"
@@ -430,7 +432,7 @@ def insert_citation(
         s.findtext(_bq("Tag")) for s in pkg.root(part).findall(_bq("Source"))
     }:
         raise TargetNotFound(
-            f"no source with tag {tag!r}; add_source first"
+            f"no source with tag {tag!r}; manage_source action='add' first"
         )
 
     seen = 0
@@ -489,7 +491,10 @@ def insert_citation(
     r5 = etree.SubElement(content, qn("w:r"))
     etree.SubElement(r5, qn("w:fldChar")).set(qn("w:fldCharType"), "end")
 
+    space = _runmap.leading_space_run(p, end, covered[-1])
     covered[-1].addnext(sdt)
+    if space is not None:
+        covered[-1].addnext(space)  # "volunteers (Fenwick, 2024)", not "volunteers(..."
     pkg.mark_dirty()
     return {"citation_inserted": tag, "placeholder": t.text}
 
@@ -505,7 +510,7 @@ def insert_bibliography(
     """Insert a BIBLIOGRAPHY field (renders the full reference list from the
     source store in the selected style on field update)."""
     if _find_store(pkg) is None:
-        raise WordMcpError("no bibliography sources; add_source first")
+        raise WordMcpError("no bibliography sources; manage_source action='add' first")
     _ensure_bibliography_style_def(pkg)
 
     els: list[etree._Element] = []
@@ -522,7 +527,7 @@ def insert_bibliography(
 
     fp = etree.Element(qn("w:p"))
     ppr = etree.SubElement(fp, qn("w:pPr"))
-    etree.SubElement(ppr, qn("w:pStyle")).set(qn("w:val"), "Bibliography")
+    etree.SubElement(ppr, qn("w:pStyle")).set(qn("w:val"), _ensure_bibliography_style_def(pkg))
     r1 = etree.SubElement(fp, qn("w:r"))
     begin = etree.SubElement(r1, qn("w:fldChar"))
     begin.set(qn("w:fldCharType"), "begin")
@@ -565,18 +570,23 @@ def insert_bibliography(
     return {"bibliography_inserted": True, "title": title}
 
 
-def _ensure_bibliography_style_def(pkg: DocxPackage) -> None:
+def _ensure_bibliography_style_def(pkg: DocxPackage) -> str:
+    """The document's Bibliography style ID (a localized file names it
+    otherwise), defined first when it has none."""
+    from .styleident import own_or_new, style_id
+
+    sid, defined = own_or_new(pkg, "bibliography")
+    if defined:
+        return sid
     root = pkg.root("word/styles.xml")
-    have = {s.get(qn("w:styleId")) for s in root.findall(qn("w:style"))}
-    if "Bibliography" in have:
-        return
     s = etree.SubElement(root, qn("w:style"))
     s.set(qn("w:type"), "paragraph")
-    s.set(qn("w:styleId"), "Bibliography")
+    s.set(qn("w:styleId"), sid)
     etree.SubElement(s, qn("w:name")).set(qn("w:val"), "Bibliography")
-    etree.SubElement(s, qn("w:basedOn")).set(qn("w:val"), "Normal")
+    etree.SubElement(s, qn("w:basedOn")).set(qn("w:val"), style_id(pkg, "normal"))
     ppr = etree.SubElement(s, qn("w:pPr"))
     ind = etree.SubElement(ppr, qn("w:ind"))
     ind.set(qn("w:left"), "720")
     ind.set(qn("w:hanging"), "720")
     pkg.mark_dirty("word/styles.xml")
+    return sid

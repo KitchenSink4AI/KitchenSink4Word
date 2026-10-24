@@ -1,10 +1,13 @@
-"""LIVE: concurrency and dialog-prevention verification for live mode.
+"""LIVE round: concurrency + dialog-prevention verification for the
+v2.0.0 live-mode fix batch.
 
-These tests spawn their own visible Word instance, fire concurrent live
+Written non-live (the author's Word was open, so no live
+run was possible); these run in the next zero-foreign-WINWORD live
+round. They spawn their own visible Word instance, fire concurrent live
 writes through the SERVER layer from multiple threads, and assert the
 serialization lock produced intact, non-interleaved text; plus the
-single-agent tracked-replace repro (a document that already contains
-tracked changes). They are marked live and skip where Word is unavailable.
+single-agent tracked-replace repro the report asked for (a document that
+already contains tracked changes).
 """
 
 from __future__ import annotations
@@ -59,12 +62,12 @@ def busy_doc(tmp_path_factory):
 @live_mark
 @needs_word
 def test_concurrent_live_writes_serialize_without_interleaving(busy_doc):
-    """The failure mode seen under load, reproduced deliberately: many
+    """The stress report's failure mode, reproduced deliberately: many
     threads writing through the server layer at once. Under the lock,
     every write must land intact (no character-level interleaving, no
     garbled text) and every call must succeed or refuse cleanly.
 
-    A live call that finds the
+    Since the M1 repair (2.2.1 release review) a live call that finds the
     COM lock held is REFUSED with CallNotStarted instead of queueing, so
     "refuse cleanly" is now the common outcome here: a refused write must
     be wholly absent, a completed one wholly present."""
@@ -168,7 +171,7 @@ def test_tracked_replace_single_agent_on_pretracked_doc(busy_doc):
 @live_mark
 @needs_word
 def test_word_status_reports_dialog_free_and_lock_state(busy_doc):
-    """Live checklist item: a normal session shows
+    """Live checklist item: after the fix batch, a normal session shows
     no pending dialogs, and com_word_status carries the serialization
     block."""
     out = srv.com_word_status()

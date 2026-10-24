@@ -1,6 +1,6 @@
-"""Gauntlet: adversarial inputs, foreign-origin files, fuzz sequences.
+"""The gauntlet: adversarial inputs, foreign-origin files, fuzz sequences.
 
-Every failure mode must be a CLEAN typed error, never a corrupted output file,
+Every failure mode must be a CLEAN typed error — never a corrupted output file,
 never a stack trace masquerading as a result.
 """
 
@@ -8,7 +8,6 @@ import io
 import random
 import shutil
 import zipfile
-from pathlib import Path
 
 import pytest
 from docx import Document
@@ -21,8 +20,9 @@ from word_mcp.core.errors import (
 )
 from word_mcp.core.package import DocxPackage
 from word_mcp.ops import notes, read, tables as tb, text as tx
+from make_corpus import corpus_dir
 
-CORPUS = Path(__file__).resolve().parents[1] / "corpus"
+CORPUS = corpus_dir()  # this session's synthetic corpus (tests/make_corpus.py)
 
 
 # -------------------------------------------------------------- adversarial

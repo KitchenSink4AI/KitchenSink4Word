@@ -366,7 +366,10 @@ def _nb_doc(tmp_path, extra_notes=()):
     assert r["converted"]
     pkg.save(do_backup=False)
     for anchor, note in extra_notes:
-        srv.manage_note(path, action="insert", note_type="footnote", text=note, location={"search": {"text": anchor}}, backup=False)
+        # a search that matches twice ("Legitimacy" is in
+        # the body and the reference list) now refuses unless occurrence
+        # picks one; this fixture always meant the first, the body's.
+        srv.manage_note(path, action="insert", note_type="footnote", text=note, location={"search": {"text": anchor, "occurrence": 1}}, backup=False)
     return path
 
 
@@ -493,12 +496,12 @@ def test_dry_run_still_byte_identical(tmp_path):
     assert md5(path) == before
 
 
-# ============================= scope add 1: outline_level 
+# ============================= scope add 1: outline_level
 
 
 @pytest.fixture
 def template_doc(tmp_path):
-    """NSU-template pattern: Normal-styled paragraph, direct bold formatting,
+    """Outline-based-template pattern: Normal-styled paragraph, direct bold formatting,
     heading hierarchy meant to live in w:outlineLvl (not Heading styles)."""
     path = new_doc(tmp_path, "tmpl.docx")
     srv.insert_paragraphs(

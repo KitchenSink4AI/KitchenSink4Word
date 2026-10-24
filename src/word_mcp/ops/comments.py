@@ -99,22 +99,23 @@ def _ensure_part(pkg: DocxPackage, part: str) -> None:
         pkg.mark_dirty(rels_part)
 
 
-def _ensure_comment_style(pkg: DocxPackage) -> None:
-    """Define the CommentReference character style if the document lacks it.
-    _build_comment's reference run cites it; without the definition Word
-    silently falls back to Normal (diagnose_document flagged this)."""
+def _ensure_comment_style(pkg: DocxPackage) -> str:
+    """The document's comment reference character style ID ("annotation
+    reference"; a localized file names it otherwise), defined first when
+    the document lacks it. _build_comment's reference run cites it; without
+    the definition Word silently falls back to Normal (diagnose_document
+    flagged this)."""
+    from .styleident import CANONICAL_IDS, own_or_new, style_id
+
     if not pkg.has_part("word/styles.xml"):
-        return
+        return CANONICAL_IDS["comment_reference"]
+    sid, defined = own_or_new(pkg, "comment_reference")
+    if defined:
+        return sid
     root = pkg.root("word/styles.xml")
-    for s in root.findall(qn("w:style")):
-        if s.get(qn("w:styleId")) == "CommentReference":
-            return
-        name = s.find(qn("w:name"))
-        if name is not None and name.get(qn("w:val")) == "annotation reference":
-            return
     style = etree.SubElement(root, qn("w:style"))
     style.set(qn("w:type"), "character")
-    style.set(qn("w:styleId"), "CommentReference")
+    style.set(qn("w:styleId"), sid)
     etree.SubElement(style, qn("w:name")).set(
         qn("w:val"), "annotation reference"
     )
@@ -125,6 +126,7 @@ def _ensure_comment_style(pkg: DocxPackage) -> None:
     etree.SubElement(rpr, qn("w:sz")).set(qn("w:val"), "16")
     etree.SubElement(rpr, qn("w:szCs")).set(qn("w:val"), "16")
     pkg.mark_dirty("word/styles.xml")
+    return sid
 
 
 def _next_comment_id(pkg: DocxPackage) -> int:
@@ -158,7 +160,7 @@ def _build_comment(
             ref_r = etree.SubElement(p, qn("w:r"))
             rpr = etree.SubElement(ref_r, qn("w:rPr"))
             etree.SubElement(rpr, qn("w:rStyle")).set(
-                qn("w:val"), "CommentReference"
+                qn("w:val"), _ensure_comment_style(pkg)
             )
             etree.SubElement(ref_r, qn("w:annotationRef"))
         if line:
@@ -204,8 +206,20 @@ def _register_person(pkg: DocxPackage, author: str) -> None:
 
 
 def _default_initials(author: str) -> str:
-    parts = re.split(r"\s+", author.strip())
-    return "".join(p[0].upper() for p in parts if p)[:3] or "C"
+    # letters only. "Claude (Reviewer)" gave "C(".
+    parts = re.findall(r"[^\W\d_]+", author)
+    return "".join(p[0].upper() for p in parts)[:3] or "C"
+
+
+def _signer(author: str | None, initials: str | None) -> tuple[str, str | None]:
+    """a named author signs as given; otherwise the default identity
+    (the user's own Office name and initials, or the assistant label)."""
+    if author:
+        return author, initials
+    from ..core import authorship
+
+    name, own = authorship.default_identity()
+    return name, initials or own
 
 
 def add_comment(
@@ -213,11 +227,12 @@ def add_comment(
     *,
     anchor_text: str,
     text: str,
-    author: str = "Claude",
+    author: str | None = None,
     initials: str | None = None,
     occurrence: int = 1,
 ) -> dict:
     """Comment on `anchor_text` (the commented range in the body)."""
+    author, initials = _signer(author, initials)
     for part in _PARTS:
         _ensure_part(pkg, part)
     _ensure_comment_style(pkg)
@@ -251,14 +266,55 @@ def add_comment(
     crs.set(qn("w:id"), str(cid))
     cre = etree.Element(qn("w:commentRangeEnd"))
     cre.set(qn("w:id"), str(cid))
-    runs[0].addprevious(crs)
-    runs[-1].addnext(cre)
+    # Text inside a plain-text content control, or one bound to the
+    # document's data, cannot hold a comment: Word refuses the file. Word's
+    # own Comments.Add anchors such a comment on the whole control, and so
+    # does this.
+    first = _closed_control(runs[0], p)
+    last = _closed_control(runs[-1], p)
+    (first if first is not None else runs[0]).addprevious(crs)
+    (last if last is not None else runs[-1]).addnext(cre)
     ref_r = etree.Element(qn("w:r"))
     ref = etree.SubElement(ref_r, qn("w:commentReference"))
     ref.set(qn("w:id"), str(cid))
     cre.addnext(ref_r)
     pkg.mark_dirty()
-    return {"comment_id": str(cid), "author": author}
+    out = {"comment_id": str(cid), "author": author}
+    control = first if first is not None else last
+    if control is not None:
+        out["anchored_on"] = f"the whole content control {_control_name(control)!r}"
+    return out
+
+
+def _closed_control(el: etree._Element, stop: etree._Element) -> etree._Element | None:
+    """The outermost content control around el (below stop) that cannot hold
+    comment marks: any kind but rich text (plain text, date, drop-down,
+    combo box, picture, check box and the like) or one bound to the
+    document's data (w:dataBinding)."""
+    found = None
+    node = el.getparent()
+    while node is not None and node is not stop:
+        if node.tag == qn("w:sdt"):
+            pr = node.find(qn("w:sdtPr"))
+            if pr is not None and (pr.find(qn("w:dataBinding")) is not None or any(
+                    etree.QName(c).localname in _CLOSED_KINDS for c in pr)):
+                found = node
+        node = node.getparent()
+    return found
+
+
+#: content control kinds whose content holds plain values, not rich text
+_CLOSED_KINDS = {"text", "date", "dropDownList", "comboBox", "picture", "checkbox",
+                 "citation", "equation"}
+
+
+def _control_name(sdt: etree._Element) -> str:
+    pr = sdt.find(qn("w:sdtPr"))
+    for tag in ("w:alias", "w:tag"):
+        el = pr.find(qn(tag)) if pr is not None else None
+        if el is not None and el.get(qn("w:val")):
+            return el.get(qn("w:val"))
+    return "(unnamed)"
 
 
 def reply_to_comment(
@@ -266,10 +322,11 @@ def reply_to_comment(
     *,
     comment_id: str,
     text: str,
-    author: str = "Claude",
+    author: str | None = None,
     initials: str | None = None,
 ) -> dict:
     """Threaded reply to an existing comment."""
+    author, initials = _signer(author, initials)
     parent = _find_comment(pkg, comment_id)
     parent_para_id = _last_para_id(parent)
     if parent_para_id is None:
@@ -309,7 +366,7 @@ def reply_to_comment(
     ref.set(qn("w:id"), str(cid))
     cre.addnext(ref_r)
     pkg.mark_dirty()
-    return {"reply_id": str(cid), "parent_id": comment_id}
+    return {"reply_id": str(cid), "parent_id": comment_id, "author": author}
 
 
 def _find_comment(pkg: DocxPackage, comment_id: str) -> etree._Element:
@@ -324,7 +381,11 @@ def _find_comment(pkg: DocxPackage, comment_id: str) -> etree._Element:
         None,
     )
     if c is None:
-        raise TargetNotFound(f"no comment with id {comment_id}")
+        err = TargetNotFound(f"no comment with id {comment_id}")
+        # the view and the outline show no comment ids.
+        err.hint = ("word_read get_comments lists the comment ids; ids renumber "
+                    "when Word saves the file, so read them again first.")
+        raise err
     return c
 
 

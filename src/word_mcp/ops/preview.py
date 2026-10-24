@@ -199,9 +199,14 @@ def preview_replace(
             if _has_paragraph_ancestor(p):
                 nested_seen = True
                 continue  # text-box paragraphs: covered by their host's pass
-            text, _segments = _runmap.build_map(p)
+            text, segments = _runmap.build_map(p)
+            # text Word does not show (a field's stored result inside another
+            # field's code): the real run leaves it alone, so the preview does
+            hidden = _runmap.hidden_spans(p, segments)
             for i, (find, repl, use_regex) in enumerate(items):
                 found = _item_matches(text, find, repl, use_regex)
+                if hidden:
+                    found = [m for m in found if not _runmap.touches(hidden, m[0], m[1])]
                 for start, end, actual in found:
                     per_item[i] += 1
                     if len(matches) >= _MATCH_DETAIL_CAP:
@@ -211,13 +216,11 @@ def preview_replace(
                         "item": i,
                         "part": part,
                         "match": text[start:end],
-                        "before": text[
-                            max(0, start - _CONTEXT) : end + _CONTEXT
-                        ],
+                        "before": _runmap.without(text, hidden, start - _CONTEXT, end + _CONTEXT),
                         "after": (
-                            text[max(0, start - _CONTEXT) : start]
+                            _runmap.without(text, hidden, start - _CONTEXT, start)
                             + actual
-                            + text[end : end + _CONTEXT]
+                            + _runmap.without(text, hidden, end, end + _CONTEXT)
                         ),
                     }
                     if part == "word/document.xml":
@@ -234,6 +237,8 @@ def preview_replace(
                 # sees post-replacement text — the real engine's semantics.
                 for start, end, actual in reversed(found):
                     text = text[:start] + actual + text[end:]
+                    delta = len(actual) - (end - start)
+                    hidden = [(a + delta, b + delta) if a >= end else (a, b) for a, b in hidden]
             part_ordinal += 1
 
     # Read-only contract: nothing may have been marked dirty by this call.

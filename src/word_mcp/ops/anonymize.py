@@ -1,7 +1,7 @@
 """Peer-review anonymization: reversible masking of self-citations.
 
 Distinct from redaction (ops/redaction.py destroys text permanently): this
-module masks the submitting author's own citations and reference entries the way journal
+module masks the manuscript author's self-citations and reference entries the way journal
 submission guidelines ask ("Author, 1999" / "Author (1999). [Details removed
 for peer review.]"), scrubs identifying metadata, and writes a reversal
 mapping so the accepted manuscript can be restored exactly.
@@ -34,8 +34,9 @@ from pathlib import Path
 
 from lxml import etree
 
+from ..core import deadline as _deadline
 from ..core.errors import WordMcpError
-from ..core.package import DocxPackage, qn
+from ..core.package import DocxPackage, qn, rels_source
 from ..core.sandbox import check_path
 from . import _runmap
 from .citecheck import _REF_HEADINGS, _REF_YEAR, _YEAR
@@ -189,6 +190,111 @@ def _default_mapping_path(pkg: DocxPackage) -> Path:
     return pkg.path.with_name(pkg.path.stem + ".anonymization.json")
 
 
+# ------------------------------------------------------- identity
+#
+# the reviewer identity Word stores outside the
+# text. Every tracked change (w:ins, w:del, moves, formatting changes) and
+# every comment carries w:author, comments carry w:initials, and people.xml
+# lists each person with a presence identity (often an e-mail address). The
+# 2.2.1-era pass changed only creator and lastModifiedBy, so all of these
+# kept the names it was asked to remove while the result read as complete.
+
+_W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+_W15_NS = "http://schemas.microsoft.com/office/word/2012/wordml"
+_IDENTITY_ATTRS = (f"{{{_W_NS}}}author", f"{{{_W15_NS}}}author")
+_INITIALS = f"{{{_W_NS}}}initials"
+_PRESENCE = f"{{{_W15_NS}}}presenceInfo"
+_PRESENCE_ATTRS = (f"{{{_W15_NS}}}userId", f"{{{_W15_NS}}}providerId")
+
+
+def _identity_parts(pkg: DocxPackage) -> list[str]:
+    """Every XML part but the relationship parts and the content types: a
+    name is anonymized only once it is gone from every part the file holds,
+    a part nothing relates to included."""
+    return [n for n in pkg.part_names()
+            if n.lower().endswith(".xml") and rels_source(n) is None
+            and n != "[Content_Types].xml"]
+
+
+def _initials_of(label: str) -> str:
+    letters = [w[0] for w in re.findall(r"[^\W\d_]+", label)]
+    return "".join(letters).upper()[:4] or "A"
+
+
+def _labels(author_names: list[str], replacement: str) -> dict[str, str]:
+    """casefolded listed name -> the label it becomes. One name keeps the
+    plain replacement; several are numbered so distinct reviewers stay
+    distinct."""
+    names = [n.strip() for n in author_names if n.strip()]
+    if len(names) == 1:
+        return {names[0].casefold(): replacement}
+    return {n.casefold(): f"{replacement} {i}" for i, n in enumerate(names, 1)}
+
+
+def _scrub_identity(pkg: DocxPackage, labels: dict[str, str]) -> tuple[list[dict], dict]:
+    """Replace listed names in every identity attribute; return the mapping
+    records and per-kind counts."""
+    records: list[dict] = []
+    counts = {"revision_authors": 0, "comment_authors": 0, "people": 0}
+    for part in _identity_parts(pkg):
+        raw = pkg.raw_part(part)
+        if not any(k.encode("utf-8") in raw.lower() for k in labels) and b"presenceInfo" not in raw:
+            continue
+        root = pkg.root(part)
+        dirty = False
+        for n, el in enumerate(root.iter()):
+            if not isinstance(el.tag, str):
+                continue
+            for attr in _IDENTITY_ATTRS:
+                value = el.get(attr)
+                if value is None or value.strip().casefold() not in labels:
+                    continue
+                label = labels[value.strip().casefold()]
+                records.append({"part": part, "element": n, "attr": attr,
+                                "original": value, "replaced_with": label})
+                el.set(attr, label)
+                dirty = True
+                local = el.tag.rsplit("}", 1)[-1]
+                if local == "comment":
+                    counts["comment_authors"] += 1
+                    ini = el.get(_INITIALS)
+                    if ini is not None:
+                        new_ini = _initials_of(label)
+                        records.append({"part": part, "element": n, "attr": _INITIALS,
+                                        "original": ini, "replaced_with": new_ini})
+                        el.set(_INITIALS, new_ini)
+                elif local == "person":
+                    counts["people"] += 1
+                    for m, child in enumerate(el.iter(_PRESENCE)):
+                        for pattr in _PRESENCE_ATTRS:
+                            pv = child.get(pattr)
+                            if pv is None:
+                                continue
+                            new_pv = label if pattr.endswith("userId") else "None"
+                            records.append({"part": part, "element": n, "child": m,
+                                            "attr": pattr, "original": pv,
+                                            "replaced_with": new_pv})
+                            child.set(pattr, new_pv)
+                else:
+                    counts["revision_authors"] += 1
+        if dirty:
+            pkg.mark_dirty(part)
+    return records, counts
+
+
+def _identity_target(pkg: DocxPackage, rec: dict):
+    if not pkg.has_part(rec["part"]):
+        return None
+    els = [e for e in pkg.root(rec["part"]).iter()]
+    if rec["element"] >= len(els):
+        return None
+    el = els[rec["element"]]
+    if "child" in rec:
+        kids = list(el.iter(_PRESENCE))
+        return kids[rec["child"]] if rec["child"] < len(kids) else None
+    return el
+
+
 # ------------------------------------------------------------------- public
 
 
@@ -223,6 +329,11 @@ def anonymize_for_review(
     name_re = _surname_re(surnames)
     if not isinstance(replacement, str) or not replacement:
         raise WordMcpError("replacement must be a non-empty string")
+    # Imported content it cannot see: refuse before any change or
+    # mapping file rather than leave a self-citation behind unflagged.
+    from .altchunks import refuse_if_present
+
+    refuse_if_present(pkg, "anonymize_for_review")
 
     map_path = (
         Path(mapping_path) if mapping_path else _default_mapping_path(pkg)
@@ -330,6 +441,10 @@ def anonymize_for_review(
                 metadata[local] = original or ""
                 pkg.mark_dirty("docProps/app.xml")
 
+    # ---- reviewer identity: revision and comment authors, initials,
+    # people.xml. Exact names only, case-insensitive.
+    identity, identity_counts = _scrub_identity(pkg, _labels(author_names, replacement))
+
     # ---- flag-only pass: self-identifying prose this tool will NOT edit.
     flags: list[dict] = []
     style_outline = _style_outline_map(pkg)
@@ -382,7 +497,11 @@ def anonymize_for_review(
         "replacement": replacement,
         "changes": changes,
         "metadata": metadata,
+        "identity": identity,
     }
+    # the mapping is the call's first write, so the call commits
+    # here; the document save that follows is then past its point of no return.
+    _deadline.commit_or_raise("the anonymization")
     map_path.write_text(
         json.dumps(mapping, indent=2, ensure_ascii=False), encoding="utf-8"
     )
@@ -392,6 +511,7 @@ def anonymize_for_review(
             "self_citations": counts["self_citations"],
             "reference_entries": counts["reference_entries"],
             "metadata_fields": sorted(metadata),
+            **identity_counts,
         },
         "flagged_not_changed": flags,
         "mapping_path": str(map_path),
@@ -518,6 +638,17 @@ def deanonymize(pkg: DocxPackage, mapping_path: str | None = None) -> dict:
         if el is not None and current != original:
             meta_restore.append((part, ns, local, original))
 
+    identity_restore = []
+    for rec in mapping.get("identity", []):
+        el = _identity_target(pkg, rec)
+        if el is None or el.get(rec["attr"]) != rec["replaced_with"]:
+            drift.append({"part": rec["part"], "identity": rec["attr"].rsplit("}", 1)[-1],
+                          "expected": rec["replaced_with"],
+                          "found": None if el is None else el.get(rec["attr"]),
+                          "problem": "reviewer identity changed since anonymization"})
+            continue
+        identity_restore.append((el, rec))
+
     if drift:
         raise WordMcpError(
             "document has drifted since anonymization; NOTHING was restored. "
@@ -558,9 +689,14 @@ def deanonymize(pkg: DocxPackage, mapping_path: str | None = None) -> dict:
             pkg.mark_dirty(part)
             meta_count += 1
 
+    for el, rec in identity_restore:
+        el.set(rec["attr"], rec["original"])
+        pkg.mark_dirty(rec["part"])
+
     return {
         "restored_text_changes": restored,
         "restored_metadata_fields": meta_count,
+        "restored_identity_fields": len(identity_restore),
         "mapping_path": str(map_path),
         "note": (
             "mapping file left on disk; delete it once the restore is "

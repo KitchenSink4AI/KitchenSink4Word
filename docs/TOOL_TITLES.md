@@ -1,8 +1,9 @@
 # Tool titles
 
-Every tool this server registers ships a `title` annotation, which is what
-the Anthropic Connectors Directory requires and what a client shows in
-place of the raw tool name. This table is GENERATED from
+Every operation this server offers has a title, which is what the
+Anthropic Connectors Directory requires and what a client can show in
+place of the raw name. The rows below are operations, named as they are
+called with `op` on one of the ten tools. This table is GENERATED from
 `src/word_mcp/core/tool_annotations.py` and a test in `tests/unit/test_tool_annotations.py`
 fails if the two ever disagree, so the English here is the English on the
 wire.
@@ -25,7 +26,9 @@ inventing one:
 Titles are unique within this server and none exceeds 40 characters. No
 title carries product or marketing language.
 
-112 tools.
+115 operations, 114 of them titled below. The 115th, `stamp_anchors` on `word_edit`,
+writes the stable paragraph ids that `get_document_view` returns, and has no title of
+its own.
 
 | Tool | Title | Source |
 |---|---|---|
@@ -59,8 +62,6 @@ title carries product or marketing language.
 | `delete_table` | Delete Table | mechanical |
 | `detect_citation_system` | Detect Citation System | mechanical |
 | `diagnose_document` | Diagnose Document | mechanical |
-| `disable_tools` | Disable Tools | mechanical |
-| `enable_tools` | Enable Tools | mechanical |
 | `export_images` | Export Images | mechanical |
 | `export_table` | Export Table | mechanical |
 | `fill_template` | Fill Template | mechanical |
@@ -116,6 +117,7 @@ title carries product or marketing language.
 | `prepare_for_submission` | Prepare for Submission | mechanical |
 | `redact_text` | Redact Text | mechanical |
 | `resolve_revisions` | Resolve Revisions | mechanical |
+| `retrack_changes` | Retrack Changes | mechanical |
 | `search_and_replace` | Search and Replace | mechanical |
 | `search_zotero_library` | Search Zotero Library | mechanical |
 | `set_bibliography_style` | Set Bibliography Style | mechanical |
@@ -134,10 +136,13 @@ title carries product or marketing language.
 | `set_section_properties` | Set Section Properties | mechanical |
 | `set_table_properties` | Set Table Properties | mechanical |
 | `set_textbox_text` | Set Textbox Text | mechanical |
+| `set_track_changes` | Set Track Changes | mechanical |
 | `set_watermark` | Set Watermark | mechanical |
 | `setup_chapter_headers` | Setup Chapter Headers | mechanical |
 | `sort_table` | Sort Table | mechanical |
 | `split_document` | Split Document | mechanical |
 | `structured_diff` | Structured Diff | mechanical |
+| `update_notices` | Update Notices | mechanical |
+| `update_now` | Update Now | mechanical |
 | `validate` | Validate Document | first clause of its description |
 | `word_count` | Word Count | mechanical |

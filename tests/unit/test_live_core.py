@@ -1,4 +1,4 @@
-"""Live COM layer core tests .
+"""Live COM layer core tests (v2.0 L1).
 
 The `live` tests spawn their own VISIBLE Word instance with a throwaway
 document and quit it afterward; they skip cleanly where Word is unavailable

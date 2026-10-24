@@ -11,14 +11,28 @@ from __future__ import annotations
 from lxml import etree
 
 from ..core.errors import TargetNotFound, WordMcpError
-from ..core.package import DocxPackage, qn
+from ..core.package import DocxPackage, part_rels_name, qn
 from .fields import _field_run
-from .furniture import _after_refs_index, _create_part, _sect_prs
+from .furniture import (
+    _beside_watermark,
+    _create_part,
+    _keep_only_watermark,
+    _sect_prs,
+    _sectpr_get_or_add,
+)
 from .read import _outline_level, _style_outline_map, paragraph_text
 
 _R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 _VML_SHAPE = "{urn:schemas-microsoft-com:vml}shape"
 _ALIGNMENTS = ("left", "center", "right")
+
+
+def _own_header_style(pkg: DocxPackage) -> str:
+    """The document's own header style ID, by name (a localized file
+    calls it "Kopfzeile")."""
+    from .styleident import style_id
+
+    return style_id(pkg, "header")
 
 
 def _heading_style_name(pkg: DocxPackage, level: int) -> str:
@@ -78,12 +92,44 @@ def _default_header_ref(sp: etree._Element) -> etree._Element | None:
     return None
 
 
-def _rid_to_part(pkg: DocxPackage, rid: str | None) -> str | None:
-    if rid is None:
+def _effective_ref(pkg: DocxPackage, sects, i: int, kind: str, ref_type: str):
+    """(owning section, part) of the header/footer of ref_type section i
+    shows: its own reference, else the nearest earlier section's."""
+    tag = qn("w:headerReference" if kind == "header" else "w:footerReference")
+    for j in range(i, -1, -1):
+        for r in sects[j].findall(tag):
+            if r.get(qn("w:type"), "default") == ref_type:
+                return j, _rid_to_part(pkg, r.get(f"{{{_R_NS}}}id"))
+    return None
+
+
+def _first_page_footer_like_default(pkg: DocxPackage, sects, i: int) -> str | None:
+    """Give section i a first-page footer holding a copy of its default
+    footer, unless it already shows a first-page footer. Returns the new
+    part, or None when nothing was needed."""
+    import copy as _copy
+
+    if _effective_ref(pkg, sects, i, "footer", "first") is not None:
         return None
-    rels_root = pkg.root("word/_rels/document.xml.rels")
-    target = next((r.get("Target") for r in rels_root if r.get("Id") == rid), None)
-    return "word/" + target.lstrip("/") if target else None
+    default = _effective_ref(pkg, sects, i, "footer", "default")
+    if default is None or default[1] is None or not pkg.has_part(default[1]):
+        return None
+    children = [_copy.deepcopy(c) for c in pkg.root(default[1])]
+    rid = _create_part(pkg, "footer", children)
+    ref = etree.Element(qn("w:footerReference"))
+    ref.set(qn("w:type"), "first")
+    ref.set(f"{{{_R_NS}}}id", rid)
+    sects[i].insert(0, ref)
+    # the copied footer may carry relationships (a logo): bring them along
+    src_rels = pkg.find_part(part_rels_name(default[1]))
+    new_part = _rid_to_part(pkg, rid)
+    if src_rels and new_part:
+        pkg.set_raw_part(part_rels_name(new_part), pkg.raw_part(src_rels))
+    return new_part
+
+
+def _rid_to_part(pkg: DocxPackage, rid: str | None) -> str | None:
+    return pkg.rel_part("word/document.xml", rid)
 
 
 def _effective_default_header(
@@ -102,11 +148,11 @@ def _effective_default_header(
 
 
 def _chapter_header_paragraph(
-    style_name: str, *, alignment: str, include_number: bool
+    style_name: str, *, alignment: str, include_number: bool, header_style: str = "Header",
 ) -> tuple[etree._Element, list[str]]:
     p = etree.Element(qn("w:p"))
     ppr = etree.SubElement(p, qn("w:pPr"))
-    etree.SubElement(ppr, qn("w:pStyle")).set(qn("w:val"), "Header")
+    etree.SubElement(ppr, qn("w:pStyle")).set(qn("w:val"), header_style)
     etree.SubElement(ppr, qn("w:jc")).set(qn("w:val"), alignment)
     codes = []
     if include_number:
@@ -217,8 +263,8 @@ def setup_chapter_headers(
             entry["inherited_from_section"] = None if owner == i else owner
             if part not in written_parts:
                 root = pkg.root(part)
-                # Watermark paragraphs must survive the rewrite (an earlier
-                # bug: rewriting a header destroyed watermarks).
+                # Watermark paragraphs must survive the rewrite (rewriting a
+                # header once destroyed watermarks).
                 preserved = [
                     child
                     for child in list(root)
@@ -235,12 +281,19 @@ def setup_chapter_headers(
                     for p in root.iter(qn("w:p"))
                     if id(p) not in preserved_ids
                 )
+                # a watermark's paragraph can hold the old header text in
+                # the same run or wrapper: that text is replaced, the
+                # watermark stays
+                if any(_beside_watermark(wm)[1] for wm in preserved):
+                    had_other_content = True
                 for child in list(root):
                     root.remove(child)
                 for wm in preserved:
+                    _keep_only_watermark(wm)
                     root.append(wm)
                 para, codes = _chapter_header_paragraph(
-                    style_name, alignment=alignment, include_number=include_number
+                    style_name, alignment=alignment, include_number=include_number,
+                    header_style=_own_header_style(pkg),
                 )
                 field_codes = codes
                 root.append(para)
@@ -250,7 +303,8 @@ def setup_chapter_headers(
                     replaced_content.append(part)
         else:
             para, codes = _chapter_header_paragraph(
-                style_name, alignment=alignment, include_number=include_number
+                style_name, alignment=alignment, include_number=include_number,
+                header_style=_own_header_style(pkg),
             )
             field_codes = codes
             rid = _create_part(pkg, "header", [para])
@@ -266,7 +320,14 @@ def setup_chapter_headers(
             created_parts.append(part)
             written_parts[part] = {"watermark_preserved": False}
         if first_page_blank and sp.find(qn("w:titlePg")) is None:
-            sp.insert(_after_refs_index(sp), etree.Element(qn("w:titlePg")))
+            _sectpr_get_or_add(sp, "titlePg")  # at its schema position
+            # the first-page switch also swaps in a first-page FOOTER,
+            # which a section without one shows blank: the chapter opener
+            # lost its page number. The header is what goes blank; the
+            # footer keeps showing what the section's default footer shows.
+            kept = _first_page_footer_like_default(pkg, sects, i)
+            if kept:
+                entry["first_page_footer"] = kept
             pkg.mark_dirty()
         sections_report.append(entry)
 

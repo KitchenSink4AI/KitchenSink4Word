@@ -1,0 +1,607 @@
+{
+ "from": "kitchensink4word 2.2.1",
+ "to": "kitchensink4word 3.0",
+ "call_shape": "tool(op=<op>, args={...})",
+ "tools": {
+  "anonymize_for_review": {
+   "tool": "word_review",
+   "op": "anonymize_for_review",
+   "args_changed": null
+  },
+  "apply_edits": {
+   "tool": "word_edit",
+   "op": "apply_edits",
+   "args_changed": null
+  },
+  "apply_manuscript_format": {
+   "tool": "word_format",
+   "op": "apply_manuscript_format",
+   "args_changed": null
+  },
+  "apply_style": {
+   "tool": "word_format",
+   "op": "apply_style",
+   "args_changed": null
+  },
+  "apply_template": {
+   "tool": "word_document",
+   "op": "apply_template",
+   "args_changed": null
+  },
+  "assemble_front_matter": {
+   "tool": "word_document",
+   "op": "assemble_front_matter",
+   "args_changed": null
+  },
+  "change_heading_level": {
+   "tool": "word_format",
+   "op": "change_heading_level",
+   "args_changed": null
+  },
+  "com_export_pdf": {
+   "tool": "word_app",
+   "op": "com_export_pdf",
+   "args_changed": null
+  },
+  "com_import_pdf": {
+   "tool": "word_app",
+   "op": "com_import_pdf",
+   "args_changed": null
+  },
+  "com_multi_document": {
+   "tool": "word_app",
+   "op": "com_multi_document",
+   "args_changed": null
+  },
+  "com_proofing_errors": {
+   "tool": "word_app",
+   "op": "com_proofing_errors",
+   "args_changed": null
+  },
+  "com_readability_statistics": {
+   "tool": "word_app",
+   "op": "com_readability_statistics",
+   "args_changed": null
+  },
+  "com_refresh_fields": {
+   "tool": "word_app",
+   "op": "com_refresh_fields",
+   "args_changed": null
+  },
+  "com_save_document": {
+   "tool": "word_app",
+   "op": "com_save_document",
+   "args_changed": null
+  },
+  "com_validate_opens_clean": {
+   "tool": "word_app",
+   "op": "com_validate_opens_clean",
+   "args_changed": null
+  },
+  "com_word_status": {
+   "tool": "word_read",
+   "op": "com_word_status",
+   "args_changed": null
+  },
+  "comment_report": {
+   "tool": "word_read",
+   "op": "comment_report",
+   "args_changed": null
+  },
+  "convert_citation_style": {
+   "tool": "word_references",
+   "op": "convert_citation_style",
+   "args_changed": null
+  },
+  "convert_notes": {
+   "tool": "word_references",
+   "op": "convert_notes",
+   "args_changed": null
+  },
+  "copy_document": {
+   "tool": "word_document",
+   "op": "copy_document",
+   "args_changed": null
+  },
+  "copy_table": {
+   "tool": "word_document",
+   "op": "copy_table",
+   "args_changed": {
+    "after_anchor": "renamed after_text (the old name is still accepted)"
+   }
+  },
+  "create_document": {
+   "tool": "word_document",
+   "op": "create_document",
+   "args_changed": null
+  },
+  "create_table": {
+   "tool": "word_structure",
+   "op": "create_table",
+   "args_changed": null
+  },
+  "deanonymize_document": {
+   "tool": "word_review",
+   "op": "deanonymize_document",
+   "args_changed": null
+  },
+  "define_style": {
+   "tool": "word_format",
+   "op": "define_style",
+   "args_changed": null
+  },
+  "delete_element": {
+   "tool": "word_edit",
+   "op": "delete_element",
+   "args_changed": null
+  },
+  "delete_paragraphs": {
+   "tool": "word_edit",
+   "op": "delete_paragraphs",
+   "args_changed": null
+  },
+  "delete_table": {
+   "tool": "word_structure",
+   "op": "delete_table",
+   "args_changed": null
+  },
+  "detect_citation_system": {
+   "tool": "word_read",
+   "op": "detect_citation_system",
+   "args_changed": null
+  },
+  "diagnose_document": {
+   "tool": "word_read",
+   "op": "diagnose_document",
+   "args_changed": null
+  },
+  "disable_tools": {
+   "tool": null,
+   "op": null,
+   "args_changed": null,
+   "reason": "removed: every operation is available from the start"
+  },
+  "enable_tools": {
+   "tool": null,
+   "op": null,
+   "args_changed": null,
+   "reason": "removed: every operation is available from the start"
+  },
+  "export_images": {
+   "tool": "word_media",
+   "op": "export_images",
+   "args_changed": null
+  },
+  "export_table": {
+   "tool": "word_document",
+   "op": "export_table",
+   "args_changed": null
+  },
+  "fill_template": {
+   "tool": "word_document",
+   "op": "fill_template",
+   "args_changed": null
+  },
+  "find_text": {
+   "tool": "word_read",
+   "op": "find_text",
+   "args_changed": null
+  },
+  "fix_accessibility": {
+   "tool": "word_document",
+   "op": "fix_accessibility",
+   "args_changed": null
+  },
+  "format_cells": {
+   "tool": "word_structure",
+   "op": "format_cells",
+   "args_changed": null
+  },
+  "format_text": {
+   "tool": "word_format",
+   "op": "format_text",
+   "args_changed": null
+  },
+  "get_comments": {
+   "tool": "word_read",
+   "op": "get_comments",
+   "args_changed": null
+  },
+  "get_document_info": {
+   "tool": "word_read",
+   "op": "get_document_info",
+   "args_changed": null
+  },
+  "get_document_view": {
+   "tool": "word_read",
+   "op": "get_document_view",
+   "args_changed": {
+    "stamp_anchors": "removed from the read op; stamp_anchors=true is word_edit.stamp_anchors"
+   },
+   "also": [
+    {
+     "tool": "word_edit",
+     "op": "stamp_anchors",
+     "when": "stamp_anchors=true"
+    }
+   ]
+  },
+  "get_headers_footers": {
+   "tool": "word_read",
+   "op": "get_headers_footers",
+   "args_changed": null
+  },
+  "get_outline": {
+   "tool": "word_read",
+   "op": "get_outline",
+   "args_changed": null
+  },
+  "get_paragraph_format": {
+   "tool": "word_read",
+   "op": "get_paragraph_format",
+   "args_changed": null
+  },
+  "get_protection": {
+   "tool": "word_read",
+   "op": "get_protection",
+   "args_changed": null
+  },
+  "get_revision_report": {
+   "tool": "word_read",
+   "op": "get_revision_report",
+   "args_changed": null
+  },
+  "get_server_info": {
+   "tool": "word_read",
+   "op": "get_server_info",
+   "args_changed": null
+  },
+  "get_styles": {
+   "tool": "word_read",
+   "op": "get_styles",
+   "args_changed": null
+  },
+  "get_table": {
+   "tool": "word_read",
+   "op": "get_table",
+   "args_changed": null
+  },
+  "get_text": {
+   "tool": "word_read",
+   "op": "get_text",
+   "args_changed": null
+  },
+  "get_tracked_changes": {
+   "tool": "word_read",
+   "op": "get_tracked_changes",
+   "args_changed": null
+  },
+  "get_workflows": {
+   "tool": "word_read",
+   "op": "get_workflows",
+   "args_changed": null
+  },
+  "import_table": {
+   "tool": "word_structure",
+   "op": "import_table",
+   "args_changed": {
+    "after_anchor": "renamed after_text (the old name is still accepted)"
+   }
+  },
+  "insert_bookmark": {
+   "tool": "word_references",
+   "op": "insert_bookmark",
+   "args_changed": {
+    "anchor_text": "renamed at_text (the old name is still accepted)"
+   }
+  },
+  "insert_break": {
+   "tool": "word_edit",
+   "op": "insert_break",
+   "args_changed": null
+  },
+  "insert_caption": {
+   "tool": "word_references",
+   "op": "insert_caption",
+   "args_changed": {
+    "after_anchor": "renamed after_text (the old name is still accepted)"
+   }
+  },
+  "insert_chart": {
+   "tool": "word_media",
+   "op": "insert_chart",
+   "args_changed": null
+  },
+  "insert_citation": {
+   "tool": "word_references",
+   "op": "insert_citation",
+   "args_changed": null
+  },
+  "insert_content_control": {
+   "tool": "word_media",
+   "op": "insert_content_control",
+   "args_changed": {
+    "after_anchor": "renamed after_text (the old name is still accepted)"
+   }
+  },
+  "insert_cross_reference": {
+   "tool": "word_references",
+   "op": "insert_cross_reference",
+   "args_changed": null
+  },
+  "insert_document": {
+   "tool": "word_document",
+   "op": "insert_document",
+   "args_changed": null
+  },
+  "insert_equation": {
+   "tool": "word_media",
+   "op": "insert_equation",
+   "args_changed": {
+    "anchor_text": "renamed at_text (the old name is still accepted)"
+   }
+  },
+  "insert_field": {
+   "tool": "word_media",
+   "op": "insert_field",
+   "args_changed": null
+  },
+  "insert_hyperlink": {
+   "tool": "word_media",
+   "op": "insert_hyperlink",
+   "args_changed": {
+    "anchor_text": "renamed at_text (the old name is still accepted)"
+   }
+  },
+  "insert_image": {
+   "tool": "word_media",
+   "op": "insert_image",
+   "args_changed": null
+  },
+  "insert_list": {
+   "tool": "word_structure",
+   "op": "insert_list",
+   "args_changed": {
+    "levels[].format=lowerLetter": "now levels[].format=lower_letter (the old value is still accepted)",
+    "levels[].format=upperLetter": "now levels[].format=upper_letter (the old value is still accepted)",
+    "levels[].format=lowerRoman": "now levels[].format=lower_roman (the old value is still accepted)",
+    "levels[].format=upperRoman": "now levels[].format=upper_roman (the old value is still accepted)",
+    "levels[].format=decimalZero": "now levels[].format=decimal_zero (the old value is still accepted)"
+   }
+  },
+  "insert_paragraphs": {
+   "tool": "word_edit",
+   "op": "insert_paragraphs",
+   "args_changed": null
+  },
+  "insert_reference_list": {
+   "tool": "word_references",
+   "op": "insert_reference_list",
+   "args_changed": null
+  },
+  "insert_zotero_citation": {
+   "tool": "word_references",
+   "op": "insert_zotero_citation",
+   "args_changed": null
+  },
+  "list_elements": {
+   "tool": "word_read",
+   "op": "list_elements",
+   "args_changed": null
+  },
+  "live_insert_at_cursor": {
+   "tool": "word_app",
+   "op": "live_insert_at_cursor",
+   "args_changed": null
+  },
+  "live_repair": {
+   "tool": "word_app",
+   "op": "live_repair",
+   "args_changed": null
+  },
+  "live_scroll_to": {
+   "tool": "word_app",
+   "op": "live_scroll_to",
+   "args_changed": null
+  },
+  "live_set_track_changes": {
+   "tool": "word_app",
+   "op": "live_set_track_changes",
+   "args_changed": null
+  },
+  "mail_merge": {
+   "tool": "word_document",
+   "op": "mail_merge",
+   "args_changed": null
+  },
+  "manage_backups": {
+   "tool": "word_document",
+   "op": "manage_backups",
+   "args_changed": null
+  },
+  "manage_comment": {
+   "tool": "word_review",
+   "op": "manage_comment",
+   "args_changed": null
+  },
+  "manage_note": {
+   "tool": "word_references",
+   "op": "manage_note",
+   "args_changed": null
+  },
+  "manage_source": {
+   "tool": "word_references",
+   "op": "manage_source",
+   "args_changed": null
+  },
+  "mark_index_entry": {
+   "tool": "word_references",
+   "op": "mark_index_entry",
+   "args_changed": null
+  },
+  "modify_table_structure": {
+   "tool": "word_structure",
+   "op": "modify_table_structure",
+   "args_changed": null
+  },
+  "move_section": {
+   "tool": "word_structure",
+   "op": "move_section",
+   "args_changed": null
+  },
+  "parse_references": {
+   "tool": "word_read",
+   "op": "parse_references",
+   "args_changed": null
+  },
+  "prepare_for_submission": {
+   "tool": "word_review",
+   "op": "prepare_for_submission",
+   "args_changed": null
+  },
+  "redact_text": {
+   "tool": "word_edit",
+   "op": "redact_text",
+   "args_changed": null
+  },
+  "resolve_revisions": {
+   "tool": "word_review",
+   "op": "resolve_revisions",
+   "args_changed": null
+  },
+  "search_and_replace": {
+   "tool": "word_edit",
+   "op": "search_and_replace",
+   "args_changed": null
+  },
+  "search_zotero_library": {
+   "tool": "word_references",
+   "op": "search_zotero_library",
+   "args_changed": null
+  },
+  "set_bibliography_style": {
+   "tool": "word_references",
+   "op": "set_bibliography_style",
+   "args_changed": null
+  },
+  "set_cells": {
+   "tool": "word_structure",
+   "op": "set_cells",
+   "args_changed": null
+  },
+  "set_chart_data": {
+   "tool": "word_media",
+   "op": "set_chart_data",
+   "args_changed": null
+  },
+  "set_content_control": {
+   "tool": "word_media",
+   "op": "set_content_control",
+   "args_changed": null
+  },
+  "set_document_properties": {
+   "tool": "word_document",
+   "op": "set_document_properties",
+   "args_changed": null
+  },
+  "set_document_protection": {
+   "tool": "word_document",
+   "op": "set_document_protection",
+   "args_changed": {
+    "protection=readOnly": "now protection=read_only (the old value is still accepted)",
+    "protection=trackedChanges": "now protection=tracked_changes (the old value is still accepted)"
+   }
+  },
+  "set_form_fields": {
+   "tool": "word_media",
+   "op": "set_form_fields",
+   "args_changed": null
+  },
+  "set_header_footer": {
+   "tool": "word_structure",
+   "op": "set_header_footer",
+   "args_changed": null
+  },
+  "set_image": {
+   "tool": "word_media",
+   "op": "set_image",
+   "args_changed": null
+  },
+  "set_list_numbering": {
+   "tool": "word_structure",
+   "op": "set_list_numbering",
+   "args_changed": {
+    "levels[].format=lowerLetter": "now levels[].format=lower_letter (the old value is still accepted)",
+    "levels[].format=upperLetter": "now levels[].format=upper_letter (the old value is still accepted)",
+    "levels[].format=lowerRoman": "now levels[].format=lower_roman (the old value is still accepted)",
+    "levels[].format=upperRoman": "now levels[].format=upper_roman (the old value is still accepted)",
+    "levels[].format=decimalZero": "now levels[].format=decimal_zero (the old value is still accepted)"
+   }
+  },
+  "set_page_numbers": {
+   "tool": "word_structure",
+   "op": "set_page_numbers",
+   "args_changed": null
+  },
+  "set_paragraph_format": {
+   "tool": "word_format",
+   "op": "set_paragraph_format",
+   "args_changed": null
+  },
+  "set_paragraph_text": {
+   "tool": "word_edit",
+   "op": "set_paragraph_text",
+   "args_changed": null
+  },
+  "set_section_properties": {
+   "tool": "word_structure",
+   "op": "set_section_properties",
+   "args_changed": null
+  },
+  "set_table_properties": {
+   "tool": "word_structure",
+   "op": "set_table_properties",
+   "args_changed": null
+  },
+  "set_textbox_text": {
+   "tool": "word_media",
+   "op": "set_textbox_text",
+   "args_changed": null
+  },
+  "set_watermark": {
+   "tool": "word_document",
+   "op": "set_watermark",
+   "args_changed": null
+  },
+  "setup_chapter_headers": {
+   "tool": "word_structure",
+   "op": "setup_chapter_headers",
+   "args_changed": null
+  },
+  "sort_table": {
+   "tool": "word_structure",
+   "op": "sort_table",
+   "args_changed": null
+  },
+  "split_document": {
+   "tool": "word_document",
+   "op": "split_document",
+   "args_changed": null
+  },
+  "structured_diff": {
+   "tool": "word_read",
+   "op": "structured_diff",
+   "args_changed": null
+  },
+  "validate": {
+   "tool": "word_read",
+   "op": "validate",
+   "args_changed": null
+  },
+  "word_count": {
+   "tool": "word_read",
+   "op": "word_count",
+   "args_changed": null
+  }
+ }
+}

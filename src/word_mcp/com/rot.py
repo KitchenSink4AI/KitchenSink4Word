@@ -68,3 +68,19 @@ def bind_document(pythoncom, win32com, rot, moniker, name_lower):
         obj = rot.GetObject(moniker)
         return win32com.Dispatch(obj.QueryInterface(pythoncom.IID_IDispatch))
     return None
+
+
+def user_can_see(app, doc) -> bool:
+    """Whether ``doc`` is open in a Word a person uses: the Word is visible or
+    under the user's control, and the document's own window is visible.
+
+    Another server's hidden Word (or any program's background Word) holds
+    a document invisibly, often read-only, and closes it unsaved when its
+    work is done; an edit made there is in no file. Measured: a
+    hidden automation Word reports Visible and UserControl False and its
+    documents' windows invisible; a document the user double-clicked into
+    it is visible while the server's own stays invisible. A Word that
+    refuses the question raises, so the caller treats it as busy."""
+    if not (bool(app.Visible) or bool(app.UserControl)):
+        return False
+    return int(doc.Windows.Count) > 0 and bool(doc.Windows(1).Visible)

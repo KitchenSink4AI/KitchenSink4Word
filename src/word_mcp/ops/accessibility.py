@@ -88,6 +88,18 @@ def _image_containers(pkg: DocxPackage):
         yield i, container, target
 
 
+def _story_image_containers(pkg: DocxPackage):
+    """(part, drawing container, media target) for every a:blip in the
+    headers, footers and notes (the audit and the resolution check
+    used to read the body only, so a letterhead logo was never checked)."""
+    from .stories import StoryPackage, story_parts
+
+    for part in story_parts(pkg):
+        story = StoryPackage(pkg, part)
+        for _i, container, target in _image_containers(story):
+            yield part, container, target
+
+
 # ------------------------------------------------------------------- the audit
 
 
@@ -183,8 +195,41 @@ def audit_accessibility(pkg: DocxPackage) -> dict:
                 {
                     "location": {"image_index": i},
                     "target": target,
-                    "fix": "add a description with set_image_alt_text "
+                    "fix": "add a description with word_media set_image alt_text "
                            "(decorative images should say so explicitly)",
+                }
+            )
+
+    for part, container, target in _story_image_containers(pkg):
+        if container is None:
+            continue
+        docpr = container.find(f"{{{_WP}}}docPr")
+        if not ((docpr.get("descr") if docpr is not None else None) or "").strip():
+            findings["images_missing_alt_text"].append(
+                {
+                    "location": {"part": part},
+                    "target": target,
+                    "fix": "add a description in Word (right-click the picture, "
+                           "View Alt Text), or mark it decorative there",
+                }
+            )
+
+    # a chart is a graphic a screen reader needs
+    # described too; the audit passed a chart with no description.
+    chart_uri = "http://schemas.openxmlformats.org/drawingml/2006/chart"
+    charts = [gd for gd in pkg.root().iter(
+        "{http://schemas.openxmlformats.org/drawingml/2006/main}graphicData")
+        if gd.get("uri") == chart_uri]
+    for n, gd in enumerate(charts):
+        container = gd.getparent().getparent() if gd.getparent() is not None else None
+        docpr = container.find(f"{{{_WP}}}docPr") if container is not None else None
+        if not ((docpr.get("descr") if docpr is not None else None) or "").strip():
+            findings["images_missing_alt_text"].append(
+                {
+                    "location": {"chart_index": n},
+                    "target": "chart",
+                    "fix": "add a description in Word (right-click the chart, View Alt "
+                           "Text) saying what the chart shows",
                 }
             )
 
@@ -203,7 +248,8 @@ def audit_accessibility(pkg: DocxPackage) -> dict:
                     "location": {"table_index": idx},
                     "rows": len(el.findall(qn("w:tr"))),
                     "fix": "mark the first row as a repeating header with "
-                           "set_header_row_repeat so screen readers announce "
+                           "word_structure set_table_properties "
+                           "header_row_repeat so screen readers announce "
                            "column context",
                 }
             )
@@ -316,7 +362,8 @@ def audit_accessibility(pkg: DocxPackage) -> dict:
 
 
 def check_image_resolution(pkg: DocxPackage, min_dpi: int = 300) -> dict:
-    """Effective print resolution of every image in the document body.
+    """Effective print resolution of every image: the body's (by
+    image_index), then the headers', footers' and notes' (by part).
 
     For each image: native pixel dimensions (parsed from the PNG/JPEG/GIF part
     bytes) divided by the displayed size (wp:extent, 914400 EMU per inch)
@@ -325,15 +372,17 @@ def check_image_resolution(pkg: DocxPackage, min_dpi: int = 300) -> dict:
     "vector (not applicable)"; other formats (BMP, TIFF, ...) are reported as
     "unchecked (<format>)" rather than guessed.
 
-    Result: {min_dpi, images: [{image_index, target, status, pixels?,
-    display_in?, dpi?}], low_resolution: [indices], pass}.
+    Result: {min_dpi, images: [{image_index | part, target, status, pixels?,
+    display_in?, dpi?}], low_resolution: [image_index or part], pass}.
     """
     if not isinstance(min_dpi, int) or min_dpi <= 0:
         raise WordMcpError("min_dpi must be a positive integer")
     images: list[dict] = []
-    low: list[int] = []
-    for i, container, target in _image_containers(pkg):
-        entry: dict = {"image_index": i, "target": target}
+    low: list = []
+    every = [({"image_index": i}, i, c, t) for i, c, t in _image_containers(pkg)]
+    every += [({"part": part}, part, c, t) for part, c, t in _story_image_containers(pkg)]
+    for where, i, container, target in every:
+        entry: dict = {**where, "target": target}
         images.append(entry)
         if target is None:
             entry["status"] = "unchecked (no relationship target)"
@@ -362,8 +411,8 @@ def check_image_resolution(pkg: DocxPackage, min_dpi: int = 300) -> dict:
         if ext not in (".png", ".jpg", ".jpeg", ".gif"):
             entry["status"] = f"unchecked ({ext.lstrip('.') or 'unknown format'})"
             continue
-        part = "word/" + target.lstrip("/")
-        if not pkg.has_part(part):
+        part = pkg.target_part(where.get("part", "word/document.xml"), target)
+        if part is None:
             entry["status"] = "unchecked (media part missing)"
             continue
         px = _image_size_px(pkg.raw_part(part), ext)
@@ -476,7 +525,8 @@ def _fix_alt_text(pkg: DocxPackage, dry_run: bool) -> dict:
                 "target": target,
                 "reason": "placeholder alt text only; no description was "
                           "generated. Replace it with a real description via "
-                          "set_image_alt_text (or mark the image decorative).",
+                          "word_media set_image alt_text (or mark the image "
+                          "decorative).",
             }
         )
     if fixed and not dry_run:
@@ -487,7 +537,13 @@ def _fix_alt_text(pkg: DocxPackage, dry_run: bool) -> dict:
 # ---- category: heading skips
 
 
-def _builtin_target_style(tgt: int, defined: set[str]) -> str | None:
+def _builtin_target_style(tgt: int, defined: set[str],
+                          headings: dict[str, int] | None = None) -> str | None:
+    """The document's own Heading `tgt` style: found by name first (a
+    localized file calls it "berschrift2" or "2"), then the canonical IDs."""
+    for sid, lvl in (headings or {}).items():
+        if lvl == tgt and sid in defined:
+            return sid
     for cand in (f"Heading{tgt}", f"heading {tgt}"):
         if cand in defined:
             return cand
@@ -500,8 +556,9 @@ def _heading_change_blocker(
     """Reason this paragraph's heading level cannot be changed safely, or None."""
     sid = _style_id(p)
     direct = p.find(f"{qn('w:pPr')}/{qn('w:outlineLvl')}")
-    if sid and sid in _HEADING_STYLES:
-        if _builtin_target_style(tgt, defined) is None:
+    headings = getattr(style_outline, "headings", _HEADING_STYLES)
+    if sid and sid in headings:
+        if _builtin_target_style(tgt, defined, headings) is None:
             return (
                 f"target style Heading{tgt} is not defined in this "
                 "document's styles.xml"
@@ -519,12 +576,14 @@ def _heading_change_blocker(
     return "could not determine how this paragraph gets its heading level"
 
 
-def _apply_heading_level(p, tgt: int, defined: set[str]) -> None:
+def _apply_heading_level(p, tgt: int, defined: set[str],
+                         headings: dict[str, int] | None = None) -> None:
+    headings = _HEADING_STYLES if headings is None else headings
     sid = _style_id(p)
     direct = p.find(f"{qn('w:pPr')}/{qn('w:outlineLvl')}")
-    if sid and sid in _HEADING_STYLES:
+    if sid and sid in headings:
         pstyle = p.find(f"{qn('w:pPr')}/{qn('w:pStyle')}")
-        pstyle.set(qn("w:val"), _builtin_target_style(tgt, defined))
+        pstyle.set(qn("w:val"), _builtin_target_style(tgt, defined, headings))
     if direct is not None:
         direct.set(qn("w:val"), str(tgt - 1))
 
@@ -622,7 +681,7 @@ def _fix_heading_skips(pkg: DocxPackage, strategy: str, dry_run: bool) -> dict:
                 {
                     "reason": "heading structure is ambiguous; nothing was "
                               "changed. Restructure manually (apply_style or "
-                              "add_heading) or try the other strategy.",
+                              "change_heading_level) or try the other strategy.",
                     "strategy": strategy,
                     "details": ambiguous,
                 }
@@ -657,7 +716,8 @@ def _fix_heading_skips(pkg: DocxPackage, strategy: str, dry_run: bool) -> dict:
     for j in sorted(plans):
         idx, lvl, el = headings[j]
         if not dry_run:
-            _apply_heading_level(el, plans[j], defined)
+            _apply_heading_level(el, plans[j], defined,
+                                 getattr(style_outline, "headings", None))
         fixed.append(
             {
                 "paragraph_index": idx,
@@ -721,7 +781,7 @@ def _fix_table_headers(pkg: DocxPackage, dry_run: bool) -> dict:
                     "first_row": cells,
                     "reason": "first row is all-numeric and looks like data, "
                               "not column labels; not marked. Add a real "
-                              "header row, then set_header_row_repeat.",
+                              "header row, then set_table_properties header_row_repeat.",
                 }
             )
             continue

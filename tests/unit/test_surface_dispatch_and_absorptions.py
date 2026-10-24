@@ -1,11 +1,13 @@
-"""Server-surface coverage for list_elements (18-type dispatch), validate
-(14-check dispatch, options routing, loud refusals), and the absorptions
-(get_text textbox, find_text formatting, word_count exclusions,
-manage_backups snapshot, set_document_properties update_fields_on_open,
-insert_document location object).
+"""Server-surface coverage for the consolidated tools that had no entry-point
+tests: list_elements (18-type dispatch), validate (14-check dispatch, options
+routing, loud refusals), and the absorptions (get_text textbox, find_text
+formatting, word_count exclusions, manage_backups snapshot,
+set_document_properties update_fields_on_open, insert_document location
+object).
 
-Synthetic documents only (python-docx builders plus ops-level setup); no
-Word, no COM, no corpus needed.
+Runs against the v2 server surface. Synthetic documents only (python-docx
+builders plus ops-level setup); no Word, no COM, no corpus needed.
+Per-branch payloads are the v1 ops shapes verbatim.
 """
 
 from __future__ import annotations
@@ -57,7 +59,7 @@ def rich_doc(tmp_path):
     tbl.cell(0, 0).text = "H1"
     doc.save(str(f))
     pkg = DocxPackage(str(f))
-    fl.add_bookmark(pkg, "check_mark", anchor_text="Anchor paragraph")
+    fl.add_bookmark(pkg, "wave_a_mark", anchor_text="Anchor paragraph")
     nt.add_note(pkg, "footnote", anchor_text="Intro paragraph",
                 note_text="A footnote body.")
     pkg.save(do_backup=False)
@@ -87,7 +89,7 @@ def test_list_elements_tables_items_keep_v1_shape(rich_doc):
 
 def test_list_elements_bookmarks_and_footnotes(rich_doc):
     marks = srv.list_elements(str(rich_doc), type="bookmarks")
-    assert any(b["name"] == "check_mark" for b in marks["items"])
+    assert any(b["name"] == "wave_a_mark" for b in marks["items"])
     notes = srv.list_elements(str(rich_doc), type="footnotes")
     assert notes["count"] == 1
     # v1 list_footnotes item shape verbatim: id, position, text.
@@ -109,7 +111,7 @@ def test_list_elements_unknown_type_refuses(plain_doc):
 
 def test_list_elements_name_filter_on_bookmarks(rich_doc):
     hit = srv.list_elements(
-        str(rich_doc), type="bookmarks", filter={"name": "check_"}
+        str(rich_doc), type="bookmarks", filter={"name": "wave_a"}
     )
     assert hit["count"] == 1
     miss = srv.list_elements(
@@ -119,7 +121,7 @@ def test_list_elements_name_filter_on_bookmarks(rich_doc):
 
 
 def test_list_elements_inapplicable_filter_refuses(rich_doc):
-    # Tables support neither filter key.
+    # By the filter matrix, tables supports neither filter key.
     with pytest.raises(WordMcpError):
         srv.list_elements(
             str(rich_doc), type="tables", filter={"name": "H1"}
@@ -347,7 +349,7 @@ def test_insert_document_rejects_unsupported_position(tmp_path):
 # ------------------------------------------------- retired names are gone
 
 
-def test_names_not_registered():
+def test_v1_names_not_registered():
     retired = [
         "create_snapshot", "set_update_fields_flag", "get_textbox_text",
         "find_formatted", "word_count_with_exclusions", "read_toc",
@@ -362,8 +364,8 @@ def test_names_not_registered():
         "check_defined_terms", "check_brand_compliance",
         "check_template_compliance", "audit_accessibility",
     ]
-    import asyncio
+    from word_mcp import registry
 
-    shipped = {t.name for t in asyncio.run(srv.mcp.list_tools())}
+    shipped = set(registry.public_ops())
     still_there = [n for n in retired if n in shipped]
     assert not still_there, f"retired v1 names still registered: {still_there}"

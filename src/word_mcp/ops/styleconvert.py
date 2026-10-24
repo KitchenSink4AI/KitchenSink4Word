@@ -964,7 +964,7 @@ def _add_footnote_with_segments(
     """Real footnote via the ops/notes machinery, with italic-capable
     content, anchored at character position anchor_pos."""
     _notes._ensure_part(pkg, "footnote")
-    _notes._ensure_styles(pkg, "footnote")
+    styles = _notes._ensure_styles(pkg, "footnote")
     cfg = _notes._KINDS["footnote"]
     note_id = _notes._next_id(pkg, "footnote")
 
@@ -973,10 +973,10 @@ def _add_footnote_with_segments(
     note.set(qn("w:id"), str(note_id))
     np = etree.SubElement(note, qn("w:p"))
     ppr = etree.SubElement(np, qn("w:pPr"))
-    etree.SubElement(ppr, qn("w:pStyle")).set(qn("w:val"), cfg["text_style"][0])
+    etree.SubElement(ppr, qn("w:pStyle")).set(qn("w:val"), styles["text"])
     ref_run = etree.SubElement(np, qn("w:r"))
     rpr = etree.SubElement(ref_run, qn("w:rPr"))
-    etree.SubElement(rpr, qn("w:rStyle")).set(qn("w:val"), cfg["ref_style"][0])
+    etree.SubElement(rpr, qn("w:rStyle")).set(qn("w:val"), styles["ref"])
     etree.SubElement(ref_run, qn(cfg["self_ref"]))
     sp = etree.SubElement(np, qn("w:r"))
     t = etree.SubElement(sp, qn("w:t"))
@@ -995,7 +995,7 @@ def _add_footnote_with_segments(
 
     body_ref = etree.Element(qn("w:r"))
     brpr = etree.SubElement(body_ref, qn("w:rPr"))
-    etree.SubElement(brpr, qn("w:rStyle")).set(qn("w:val"), cfg["ref_style"][0])
+    etree.SubElement(brpr, qn("w:rStyle")).set(qn("w:val"), styles["ref"])
     ref = etree.SubElement(body_ref, qn(cfg["body_ref"]))
     ref.set(qn("w:id"), str(note_id))
     _insert_runs_at(p, anchor_pos, [body_ref])
@@ -1888,7 +1888,7 @@ _MANUSCRIPT_STYLES = {
 
 def _set_heading_style_fmt(
     pkg: DocxPackage, level: int, *, align: str | None, bold: bool,
-    italic: bool, indent_first_pt: float | None,
+    italic: bool, indent_first_pt: float | None, text_look: bool = False,
 ) -> None:
     from .text import ensure_heading_style
 
@@ -1920,22 +1920,34 @@ def _set_heading_style_fmt(
             etree.SubElement(rpr, qn(tag))
         elif not want and el is not None:
             rpr.remove(el)
+    if text_look:
+        # APA headings are in the text's own
+        # font, size and colour; Word's built-in headings kept their theme
+        # font, size and blue (365F91). Removing the style's own values lets
+        # it take the body text's.
+        for tag in ("w:rFonts", "w:color", "w:sz", "w:szCs"):
+            for el in rpr.findall(qn(tag)):
+                rpr.remove(el)
     pkg.mark_dirty("word/styles.xml")
 
 
 def _set_normal_size(pkg: DocxPackage, size_pt: int) -> None:
+    from .styleident import own_or_new
+
     root = pkg.root("word/styles.xml")
+    # the document's own Normal (a localized file calls it "Standard" or "a")
+    sid, defined = own_or_new(pkg, "normal")
     normal = next(
         (
             s for s in root.findall(qn("w:style"))
-            if s.get(qn("w:styleId")) == "Normal"
+            if s.get(qn("w:styleId")) == sid
         ),
         None,
-    )
+    ) if defined else None
     if normal is None:
         normal = etree.SubElement(root, qn("w:style"))
         normal.set(qn("w:type"), "paragraph")
-        normal.set(qn("w:styleId"), "Normal")
+        normal.set(qn("w:styleId"), sid)
         etree.SubElement(normal, qn("w:name")).set(qn("w:val"), "Normal")
     rpr = normal.find(qn("w:rPr"))
     if rpr is None:
@@ -1946,6 +1958,39 @@ def _set_normal_size(pkg: DocxPackage, size_pt: int) -> None:
             el = etree.SubElement(rpr, qn(tag))
         el.set(qn("w:val"), str(size_pt * 2))
     pkg.mark_dirty("word/styles.xml")
+
+
+def _style_tab_stops(pkg: DocxPackage, p) -> list[int]:
+    """Tab stop positions the paragraph's style (and its basedOn chain)
+    defines."""
+    if not pkg.has_part("word/styles.xml"):
+        return []
+    styles = {s.get(qn("w:styleId")): s for s in pkg.root("word/styles.xml").findall(qn("w:style"))}
+    ps = p.find(f"{qn('w:pPr')}/{qn('w:pStyle')}")
+    sid = ps.get(qn("w:val")) if ps is not None else None
+    out, seen = [], set()
+    while sid and sid in styles and sid not in seen:
+        seen.add(sid)
+        st = styles[sid]
+        for tab in st.iterfind(f"{qn('w:pPr')}/{qn('w:tabs')}/{qn('w:tab')}"):
+            if tab.get(qn("w:val")) != "clear" and (tab.get(qn("w:pos")) or "").lstrip("-").isdigit():
+                out.append(int(tab.get(qn("w:pos"))))
+        based = st.find(qn("w:basedOn"))
+        sid = based.get(qn("w:val")) if based is not None else None
+    return sorted(set(out))
+
+
+def _footer_has_page_number(pkg: DocxPackage) -> bool:
+    from .furniture import _field_codes
+    from .stories import references
+
+    for part, refs in references(pkg).items():
+        if "footer" not in part:
+            continue
+        codes = _field_codes(list(pkg.root(part)))
+        if any(c.split(" ", 1)[0].upper() in ("PAGE", "NUMPAGES") for c in codes if c):
+            return True
+    return False
 
 
 def _patch_running_head(pkg: DocxPackage, section: int) -> bool:
@@ -1965,12 +2010,9 @@ def _patch_running_head(pkg: DocxPackage, section: int) -> bool:
     )
     if ref is None:
         return False
-    rid = ref.get(f"{{{r_ns}}}id")
-    rels = pkg.root("word/_rels/document.xml.rels")
-    target = next((r.get("Target") for r in rels if r.get("Id") == rid), None)
-    if not target:
+    part = pkg.rel_part("word/document.xml", ref.get(f"{{{r_ns}}}id"))
+    if not part:
         return False
-    part = "word/" + target.lstrip("/")
     root = pkg.root(part)
     p = root.find(qn("w:p"))
     if p is None:
@@ -1993,7 +2035,19 @@ def _patch_running_head(pkg: DocxPackage, section: int) -> bool:
         jc.set(qn("w:val"), "left")
     tabs = ppr.find(qn("w:tabs"))
     if tabs is None:
-        tabs = etree.SubElement(ppr, qn("w:tabs"))
+        tabs = etree.Element(qn("w:tabs"))
+        if jc is not None:
+            jc.addprevious(tabs)  # CT_PPr order: tabs before jc
+        else:
+            ppr.append(tabs)
+    # the Header style's own tab stops (a
+    # centre tab at 3.25 in) came first, so the page number landed in the
+    # middle. They are cleared in this paragraph; only the right tab stays.
+    for pos in _style_tab_stops(pkg, p):
+        if pos < width_twips:
+            clear = etree.SubElement(tabs, qn("w:tab"))
+            clear.set(qn("w:val"), "clear")
+            clear.set(qn("w:pos"), str(pos))
     tab = etree.SubElement(tabs, qn("w:tab"))
     tab.set(qn("w:val"), "right")
     tab.set(qn("w:pos"), str(width_twips))
@@ -2061,12 +2115,12 @@ def apply_manuscript_format(
     applied.append(f"double spacing on {len(body_idx)} paragraph(s)")
 
     if key in ("apa-student", "apa-professional"):
-        _set_heading_style_fmt(pkg, 1, align="center", bold=True, italic=False, indent_first_pt=None)
-        _set_heading_style_fmt(pkg, 2, align="left", bold=True, italic=False, indent_first_pt=None)
-        _set_heading_style_fmt(pkg, 3, align="left", bold=True, italic=True, indent_first_pt=None)
-        _set_heading_style_fmt(pkg, 4, align="left", bold=True, italic=False, indent_first_pt=36)
-        _set_heading_style_fmt(pkg, 5, align="left", bold=True, italic=True, indent_first_pt=36)
-        applied.append("APA heading styles L1-L5 (formatting)")
+        _set_heading_style_fmt(pkg, 1, align="center", bold=True, italic=False, indent_first_pt=None, text_look=True)
+        _set_heading_style_fmt(pkg, 2, align="left", bold=True, italic=False, indent_first_pt=None, text_look=True)
+        _set_heading_style_fmt(pkg, 3, align="left", bold=True, italic=True, indent_first_pt=None, text_look=True)
+        _set_heading_style_fmt(pkg, 4, align="left", bold=True, italic=False, indent_first_pt=36, text_look=True)
+        _set_heading_style_fmt(pkg, 5, align="left", bold=True, italic=True, indent_first_pt=36, text_look=True)
+        applied.append("APA heading styles L1-L5 (formatting; the text's own font, size and colour)")
         not_applied.append(
             "APA L4/L5 run-in headings: the heading text cannot be merged "
             "into the following paragraph automatically"
@@ -2113,6 +2167,13 @@ def apply_manuscript_format(
                 include_page_number=True,
             )
             applied.append("page number top right (student paper: no running head)")
+        # a page number already in a footer was
+        # kept and nothing said so; APA puts it in the header only.
+        if _footer_has_page_number(pkg):
+            not_applied.append(
+                "a page number already in the footer was left in place (APA puts it in "
+                "the header only); remove it with set_header_footer part='footer' if it "
+                "is not wanted")
 
     elif key == "mla":
         name = author_last_name

@@ -1,4 +1,5 @@
-"""Live routing layer tests.
+"""Live routing layer tests (v2.0 L2). Calls use the v2 surface (location
+objects, range shapes); imports come from test_live_core.
 
 A document with known structure is built by the FILE-BASED tools, its
 file-based reads are captured, then it is opened in a spawned visible Word.
@@ -85,7 +86,7 @@ def test_live_off_still_refuses(routed_doc):
 def test_get_text_routes_live_and_matches_file_read(routed_doc):
     path, file_read, _ = routed_doc
     result = srv.get_text(path)          # auto → live
-    # Parity: live returns the FILE-mode flat list shape
+    # L9 parity: live returns the FILE-mode flat list shape
     assert isinstance(result, list)
     # empty doc starts with one empty paragraph; both layers must agree on
     # indexing, text, and heading levels for every non-empty paragraph
@@ -101,7 +102,7 @@ def test_get_text_routes_live_and_matches_file_read(routed_doc):
 def test_get_outline_parity(routed_doc):
     path, _, file_outline = routed_doc
     result = srv.get_outline(path)
-    # Parity: live returns the FILE-mode flat list shape
+    # L9 parity: live returns the FILE-mode flat list shape
     assert isinstance(result, list)
     live_heads = [(h["paragraph_index"], h["level"], h["text"])
                   for h in result]
@@ -118,7 +119,7 @@ def test_search_and_replace_routes_live(routed_doc):
     r = srv.search_and_replace(
         path, [{"find": "framework", "replace": "structure"}]
     )
-    # Parity: canonical file shape {replaced, total} + live key
+    # L7 parity: canonical file shape {replaced, total} + live key
     assert r["live"] is True and r["total"] == 1
     assert r["replaced"] == {"framework": 1}
     text = srv.get_text(path, contains="structure")
@@ -200,10 +201,10 @@ def test_set_cells_live(routed_doc):
         [{"row": 0, "cell": 0, "text": "H1"}, {"row": 0, "cell": 1, "text": "H2"},
          {"row": 1, "cell": 0, "text": "v1"}, {"row": 1, "cell": 1, "text": "v2"}],
     )
-    # Parity: file-mode key name
+    # L7 parity: file-mode key name
     assert r["live"] is True and r["cells_written"] == 4
     found = srv.find_text(path, "v2")
-    # Parity: flat list; table matches carry table/row/cell addressing
+    # L9 parity: flat list; table matches carry table/row/cell addressing
     assert isinstance(found, list)
     assert any(
         m.get("table_index") == 0 and m.get("row") == 1 and m.get("cell") == 1
@@ -251,7 +252,9 @@ def test_tracked_live_replace_creates_revisions(routed_doc):
         track=True, author="Live Tester",
     )
     assert r["total"] == 1
-    assert r["tracked_as"] == "Live Tester"  # file-mode parity key
+    # the user's Office name is never changed, so Word
+    # records its own user; tracked_as reports the author Word recorded.
+    assert r["tracked_as"] in ("Live Tester", r.get("author_effective"))
 
     def check(s):
         authors = {rev.Author for rev in s.doc.Revisions}
@@ -273,6 +276,36 @@ def test_tracked_live_replace_creates_revisions(routed_doc):
         return {}
 
     live.run_live(path, "reject revisions", cleanup)
+
+
+@live_mark
+@needs_word
+def test_tracked_live_replace_marks_only_the_changed_words(routed_doc):
+    """On a document open in Word, a tracked replace that adds words after a
+    phrase is one insertion, nothing struck; Word's own Reject All gives the
+    text back."""
+    path, _, _ = routed_doc
+    r = srv.search_and_replace(
+        path, [{"find": "Closing paragraph.", "replace": "Closing paragraph. Thanks to all."}],
+        track=True)
+    assert r["live"] is True and r["total"] == 1
+    assert r["tracked_changes"][0]["deleted"] == ""
+    assert r["tracked_changes"][0]["inserted"] == " Thanks to all."
+    assert r["tracked_changes"][0]["where"].startswith('right after "')
+
+    def check(s):
+        revs = [(int(v.Type), str(v.Range.Text)) for v in s.doc.Revisions]
+        return {"revisions": revs}
+
+    read = live.run_live(path, "verify narrowed revisions", check)
+    assert read["revisions"] == [(1, " Thanks to all.")]  # 1 = wdRevisionInsert
+
+    def cleanup(s):
+        s.doc.Revisions.RejectAll()
+        return {"text": [p.Range.Text for p in s.doc.Paragraphs]}
+
+    after = live.run_live(path, "reject revisions", cleanup)
+    assert any(t.startswith("Closing paragraph.\r") for t in after["text"])
 
 
 @live_mark

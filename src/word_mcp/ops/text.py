@@ -11,7 +11,9 @@ import re
 
 from lxml import etree
 
-from ..core.errors import AmbiguousTarget, TargetNotFound, WordMcpError
+from ..core import authorship as _authorship
+from ..core.errors import (GuardTripped, AmbiguousTarget, TargetNotFound, UnsupportedStructure,
+                           WordMcpError)
 from ..core.package import DocxPackage, qn
 from . import _regex, _runmap
 from .read import body_items, paragraph_text
@@ -52,7 +54,7 @@ def search_and_replace(
     scope: str = "body",
     max_replacements: int | None = None,
     track: bool = False,
-    author: str = "Claude",
+    author: str | None = None,
 ) -> dict:
     """Batch replace. Each item: {find, replace, regex?: bool}.
 
@@ -64,7 +66,10 @@ def search_and_replace(
     exceed it, NOTHING is replaced and the error reports the count. Use it
     with broad regexes (.*-class patterns can rewrite the whole document).
     """
+    author, _initials, author_source = _authorship.signer(author)  # the user default
     counts = {item["find"]: 0 for item in replacements}
+    marked: list[dict] = []  # the words each tracked replacement marked
+    places = _paragraph_places(pkg) if track else _Places()
 
     # Zero-width-only regex pre-scan: a pattern that MATCHES but only at
     # zero width (pure lookarounds like (?<=foo)) used to fall through to
@@ -78,11 +83,14 @@ def search_and_replace(
             for p in pkg.root(part).iter(qn("w:p")):
                 if _runmap._in_textbox(p, pkg.root(part)):
                     continue
-                text, _ = _runmap.build_map(p)
+                text, segments = _runmap.build_map(p)
+                hidden = _runmap.hidden_spans(p, segments)
                 for i, item in enumerate(replacements):
                     if not item.get("regex"):
                         continue
                     for m in _regex.finditer(item["find"], text):
+                        if hidden and _runmap.touches(hidden, m.start(), m.end()):
+                            continue
                         zw_raw[i] = zw_raw.get(i, 0) + 1
                         if m.start() != m.end():
                             zw_eff[i] = zw_eff.get(i, 0) + 1
@@ -106,18 +114,13 @@ def search_and_replace(
             for p in pkg.root(part).iter(qn("w:p")):
                 if _runmap._in_textbox(p, pkg.root(part)):
                     continue
-                text, _ = _runmap.build_map(p)
+                text, segments = _runmap.build_map(p)
+                hidden = _runmap.hidden_spans(p, segments)
                 for item in replacements:
-                    if item.get("regex"):
-                        projected += sum(
-                            1
-                            for m in _regex.finditer(item["find"], text)
-                            if m.start() != m.end()
-                        )
-                    elif item["find"]:
-                        projected += text.count(item["find"])
+                    projected += len(_matches_word_sees(
+                        text, hidden, item["find"], item["replace"], bool(item.get("regex"))))
         if projected > max_replacements:
-            raise WordMcpError(
+            raise GuardTripped(
                 f"would make {projected} replacements, over the "
                 f"max_replacements guard of {max_replacements}; nothing was "
                 "changed. Narrow the pattern or raise the limit"
@@ -139,46 +142,154 @@ def search_and_replace(
                 # and replacement text is never re-matched (a replacement that
                 # contains its own find string must not loop).
                 text, segments = _runmap.build_map(p)
-                if use_regex:
-                    matches = [
-                        (m.start(), m.end(), m.expand(repl))
-                        for m in _regex.finditer(find, text)
-                        if m.start() != m.end()
-                    ]
-                else:
-                    if not find:
-                        continue
-                    matches = []
-                    pos = 0
-                    while True:
-                        pos = text.find(find, pos)
-                        if pos < 0:
-                            break
-                        matches.append((pos, pos + len(find), repl))
-                        pos += len(find)
+                if not use_regex and not find:
+                    continue
+                matches = _matches_word_sees(text, _runmap.hidden_spans(p, segments), find, repl,
+                                             use_regex)
+                here: list[dict] = []
                 for start, end, actual in reversed(matches):
                     if track:
                         from . import _tracked
 
-                        _tracked.tracked_replace_range(
-                            p,
-                            start,
-                            end,
-                            actual,
-                            author=author,
-                            rev_id=_tracked.next_rev_id(pkg.root(part)),
-                            date=_tracked.now_iso(),
-                        )
+                        try:
+                            words = _tracked.tracked_replace_range(
+                                p,
+                                start,
+                                end,
+                                actual,
+                                author=author,
+                                rev_id=_tracked.next_rev_id(pkg.root(part)),
+                                date=_tracked.now_iso(),
+                            )
+                        except _tracked.TrackedEditRefused as exc:
+                            _name_the_paragraph(pkg, part, p, exc)
+                            raise
+                        if words:
+                            words["place"] = places.get(p) or _part_place(part)
+                            here.append(words)
                     else:
                         _runmap.replace_range(p, segments, start, end, actual)
                     counts[find] += 1
                     dirty = True
+                marked.extend(reversed(here))
         if dirty:
             pkg.mark_dirty(part)
     result = {"replaced": counts, "total": sum(counts.values())}
     if track:
         result["tracked_as"] = author
+        result["author_source"] = author_source
+        result.update(tracked_summary(marked))
     return result
+
+
+def _matches_word_sees(text: str, hidden: list, find: str, repl: str, use_regex: bool) -> list:
+    """Non-overlapping (start, end, replacement) for one pair in one
+    paragraph's text, leaving out matches in text Word does not show (the
+    stored result of a field nested in another field's code): Word's Find
+    and Replace do not see it."""
+    if use_regex:
+        found = [(m.start(), m.end(), m.expand(repl)) for m in _regex.finditer(find, text)
+                 if m.start() != m.end()]
+    else:
+        found, pos = [], 0
+        while find:
+            pos = text.find(find, pos)
+            if pos < 0:
+                break
+            found.append((pos, pos + len(find), repl))
+            pos += len(find)
+    if hidden:
+        found = [m for m in found if not _runmap.touches(hidden, m[0], m[1])]
+    return found
+
+
+def _name_the_paragraph(pkg: DocxPackage, part: str, p, exc) -> None:
+    """Say which paragraph a refused tracked edit is in: its body index
+    (or its part, outside the body) in the message and the details."""
+    exc.details["part"] = part
+    where = "the paragraph"
+    if part == "word/document.xml":
+        idx = next((i for kind, i, el in body_items(pkg)
+                    if kind == "paragraph" and el is p), None)
+        if idx is not None:
+            exc.details["paragraph_index"] = idx
+            where = f"paragraph {idx}"
+    exc.args = (str(exc).replace("of the paragraph text", f"of {where}'s text"),)
+
+
+#: How many marked changes a tracked replace lists in its result.
+TRACKED_LISTED = 20
+
+def _part_place(part: str) -> str:
+    """How a result names a paragraph outside the body's top level."""
+    m = re.fullmatch(r"word/(footnotes|endnotes|header|footer)\d*\.xml", part)
+    kind = m.group(1) if m else ""
+    return {"footnotes": "a footnote", "endnotes": "an endnote", "header": "a header",
+            "footer": "a footer"}.get(kind, "a paragraph")
+
+
+class _Places:
+    """How a result names a paragraph: "paragraph N" for a body paragraph (the
+    number get_text shows), "a cell of table N" for one in a table. Holds
+    the elements themselves: lxml makes a new Python object for an element
+    whose old one was dropped, so an id() alone does not identify it."""
+
+    def __init__(self, pkg: DocxPackage | None = None):
+        self._by_id: dict[int, tuple[etree._Element, str]] = {}
+        if pkg is None:
+            return
+        for kind, idx, el in body_items(pkg):
+            if kind == "paragraph":
+                self._by_id[id(el)] = (el, f"paragraph {idx}")
+            else:
+                for p in el.iter(qn("w:p")):
+                    self._by_id[id(p)] = (p, f"a cell of table {idx}")
+
+    def get(self, p: etree._Element) -> str | None:
+        hit = self._by_id.get(id(p))
+        return hit[1] if hit is not None and hit[0] is p else None
+
+
+def _paragraph_places(pkg: DocxPackage) -> _Places:
+    return _Places(pkg)
+
+
+def _change_where(m: dict) -> str | None:
+    """Where a marked change sits, in words: its paragraph and the words
+    just before it."""
+    place = m.get("place")
+    if place is None or "at" not in m:
+        return m.get("where")
+    if not m["at"]:
+        return f"at the start of {place}"
+    before = (m.get("before") or "").replace(chr(10), " ").replace(chr(9), " ")
+    if m["at"] > len(before):
+        # Cut short: start at a whole word.
+        before = "..." + (before.split(" ", 1)[1] if " " in before[:-1] else before)
+    return f'{place}, right after "{before}"'
+
+
+def tracked_summary(marked: list[dict]) -> dict:
+    """The words a tracked replace marked, for its result: where each change
+    sits (its paragraph and the words just before it), and its deleted and
+    inserted words (the unchanged words around them stayed plain), the
+    first TRACKED_LISTED of them."""
+    def short(text: str) -> str:
+        return text if len(text) <= 120 else text[:120] + "..."
+
+    def entry(m: dict) -> dict:
+        out = {"deleted": short(m["deleted"]), "inserted": short(m["inserted"])}
+        where = _change_where(m)
+        if where:
+            out = {"where": where, **out}
+        if m.get("in_place"):
+            out["in_place"] = True
+        return out
+
+    out: dict = {"tracked_changes": [entry(m) for m in marked[:TRACKED_LISTED]]}
+    if len(marked) > TRACKED_LISTED:
+        out["tracked_changes_not_shown"] = len(marked) - TRACKED_LISTED
+    return out
 
 
 # ------------------------------------------------------------ paragraph CRUD
@@ -259,18 +370,59 @@ def _check_storable_text(text: str, what: str = "text") -> None:
         )
 
 
+#: The theme attribute that overrides each named-font slot.
+THEME_FONT_ATTRS = {"ascii": "asciiTheme", "hAnsi": "hAnsiTheme",
+                    "eastAsia": "eastAsiaTheme", "cs": "cstheme"}
+
+
+def drop_theme_fonts(rfonts: etree._Element) -> None:
+    """Remove each theme-font attribute whose slot now names a font: Word
+    reads w:asciiTheme before w:ascii, so leaving it makes the new font a
+    no-op."""
+    for slot, theme in THEME_FONT_ATTRS.items():
+        if rfonts.get(qn(f"w:{slot}")) is not None:
+            rfonts.attrib.pop(qn(f"w:{theme}"), None)
+
+
+def starts_right_to_left(text: str) -> bool:
+    """True when the first strongly directional character of text belongs to
+    a right-to-left script (Arabic, Hebrew, Syriac, Thaana, N'Ko...)."""
+    import unicodedata
+
+    for ch in text:
+        kind = unicodedata.bidirectional(ch)
+        if kind in ("R", "AL"):
+            return True
+        if kind == "L":
+            return False
+    return False
+
+
 def _make_paragraph(
     text: str, *, style: str | None = None, formatting: dict | None = None
 ) -> etree._Element:
     _check_storable_text(text, "paragraph text")
     p = etree.Element(qn("w:p"))
-    if style or formatting:
+    rtl = starts_right_to_left(text)
+    if style or formatting or rtl:
         ppr = etree.SubElement(p, qn("w:pPr"))
         if style:
             etree.SubElement(ppr, qn("w:pStyle")).set(qn("w:val"), style)
+        if rtl:
+            # Arabic and Hebrew paragraphs were
+            # written left-to-right, so the final full stop showed on the
+            # wrong side. A paragraph whose text starts in a right-to-left
+            # script is now a right-to-left paragraph (Unicode's rule: the
+            # first strong character decides).
+            etree.SubElement(ppr, qn("w:bidi"))
     run = etree.SubElement(p, qn("w:r"))
     if formatting:
         run.append(_make_rpr(formatting))
+    if rtl:
+        rpr = run.find(qn("w:rPr"))
+        if rpr is None:
+            rpr = etree.SubElement(run, qn("w:rPr"))
+        etree.SubElement(rpr, qn("w:rtl"))
     for i, line in enumerate(text.split("\n")):
         if i:
             etree.SubElement(run, qn("w:br"))
@@ -288,7 +440,8 @@ def _paragraph_format_clone(
     copy_format_from: (deep copy of its direct pPr minus numPr/sectPr/
     outlineLvl, deep copy of its terminal run's rPr). w:outlineLvl is
     STRUCTURAL, not visual: cloning it from a heading anchor silently made
-    new body paragraphs show up in the outline and TOC, so it is excluded; set it deliberately with
+    new body paragraphs show up in the outline and TOC, so it is excluded;
+    set it deliberately with
     set_paragraph_format's outline_level. Revision markers (w:ins/w:del/
     w:rPrChange/w:pPrChange) are never cloned — copying the anchor's tracked
     state onto brand-new paragraphs would mark them inserted/deleted by
@@ -343,7 +496,7 @@ def insert_paragraphs(
     inherit_format: bool = False,
     copy_format_from: int | None = None,
     track: bool = False,
-    author: str = "Claude",
+    author: str | None = None,
 ) -> dict:
     """Insert paragraphs. Each item: {text, style?, formatting?,
     paragraph_format?}. With track, content and paragraph marks are
@@ -362,10 +515,11 @@ def insert_paragraphs(
     set_paragraph_format (alignment, spacing, indents, keep_with_next,
     outline_level and the rest), applied AFTER the clone so it wins. It
     exists because a clone is all-or-nothing and one paragraph in a batch
-    usually differs from its neighbors in one respect: a real session
-    needed a centered heading and left-aligned body inserted together,
+    usually differs from its neighbors in one respect: a field
+    test needed a centered heading and left-aligned body inserted together,
     which took a whole lxml pass because `formatting` reaches runs only and
     jc lives on the paragraph."""
+    author, _initials, author_source = _authorship.signer(author)  # the user default
     specified = sum(
         x is not None for x in (after_index, before_index, after_anchor)
     ) + bool(at_end)
@@ -399,6 +553,14 @@ def insert_paragraphs(
                 "paragraph; with before_index or at_end use "
                 "copy_format_from=<body paragraph index> instead"
             )
+    # A number of points sent as text ("12pt") is read, as set_paragraph_format
+    # reads it; the caller's own dicts are left as they were.
+    paragraphs = [
+        {**item, "paragraph_format": coerce_point_texts(item["paragraph_format"])}
+        if isinstance(item, dict) and isinstance(item.get("paragraph_format"), dict)
+        else item
+        for item in paragraphs
+    ]
     for item in paragraphs:
         # Validate every item BEFORE any element is built: a batch that
         # refuses halfway would leave the caller guessing which half landed.
@@ -412,10 +574,16 @@ def insert_paragraphs(
                     "keys, the same ones set_paragraph_format takes"
                 )
             validate_paragraph_format(item["paragraph_format"])
+    # every item's style goes through the one resolver (a display
+    # name works; an unknown name refuses before anything is built).
+    resolved = {}
+    for item in paragraphs:
+        if isinstance(item, dict) and item.get("style") and item["style"] not in resolved:
+            resolved[item["style"]] = resolve_style(pkg, item["style"])
     new_els = [
         _make_paragraph(
             item["text"],
-            style=item.get("style"),
+            style=resolved.get(item.get("style")) or item.get("style"),
             formatting=item.get("formatting"),
         )
         for item in paragraphs
@@ -496,6 +664,7 @@ def insert_paragraphs(
         result["paragraph_formats_applied"] = applied_formats
     if track:
         result["tracked_as"] = author
+        result["author_source"] = author_source
     return result
 
 
@@ -510,7 +679,7 @@ def _expect_guard(el, index: int, expect: str | None) -> None:
 
     current = paragraph_text(el)
     if expect not in current:
-        raise TargetNotFound(
+        raise GuardTripped(
             f"delete_paragraphs: paragraph {index} does not contain the "
             f"expected text {expect[:80]!r}; its current text begins: "
             f"{current[:120]!r}. Paragraph indices shift after "
@@ -526,7 +695,7 @@ def delete_paragraphs(
     end: int | None = None,
     *,
     track: bool = False,
-    author: str = "Claude",
+    author: str | None = None,
     expect_start: str | None = None,
     expect_end: str | None = None,
 ) -> dict:
@@ -538,9 +707,10 @@ def delete_paragraphs(
     still contain the given text, or the deletion refuses with nothing
     removed. Indices go stale whenever anything inserts or deletes above
     them, which on a shared document means another agent's edit landing
-    between the read that produced the index and this call (a cross-call race found in
-    concurrency testing). The guard is opt-in on both routes so the file route and the
+    between the read that produced the index and this call (concurrency
+    matrix H4). The guard is opt-in on both routes so the file route and the
     live route behave identically."""
+    author, _initials, author_source = _authorship.signer(author)  # the user default
     end = start if end is None else end
     if end < start:
         raise WordMcpError("end must be >= start")
@@ -578,7 +748,8 @@ def delete_paragraphs(
                 el, "del", author=author, rev_id=rid + n, date=date
             )
         pkg.mark_dirty()
-        return {"deleted_tracked": len(targets), "tracked_as": author}
+        return {"deleted_tracked": len(targets), "tracked_as": author,
+                "author_source": author_source}
 
     body = pkg.body()
     remaining = sum(1 for k, _, _ in body_items(pkg) if k == "paragraph")
@@ -600,7 +771,7 @@ def delete_paragraphs(
         raise WordMcpError(
             "the paragraph range cuts through a field (TOC, PAGEREF, SEQ...); "
             "deleting it would corrupt the document; widen the range to cover "
-            "the whole field or use delete_toc for TOCs"
+            "the whole field or use delete_element type='reference_list' for TOCs"
         )
     for el in targets:
         # A paragraph carrying the section's sectPr must not vanish silently.
@@ -627,6 +798,134 @@ def delete_paragraphs(
     return result
 
 
+def _take_out_text(p: etree._Element) -> None:
+    """Remove a paragraph's runs, links and tracked insertions: the text
+    replace_paragraph_text replaces."""
+    for r in p.findall(qn("w:r")):
+        p.remove(r)
+    for wrapper in p.findall(qn("w:hyperlink")) + p.findall(qn("w:ins")):
+        p.remove(wrapper)
+
+
+#: paragraph children that hold no text of their own
+_INERT = frozenset(qn(t) for t in (
+    "w:pPr", "w:bookmarkStart", "w:bookmarkEnd", "w:commentRangeStart", "w:commentRangeEnd", "w:proofErr",
+    "w:permStart", "w:permEnd", "w:moveFromRangeStart", "w:moveFromRangeEnd", "w:moveToRangeStart",
+    "w:moveToRangeEnd", "w:customXmlInsRangeStart", "w:customXmlInsRangeEnd", "w:customXmlDelRangeStart",
+    "w:customXmlDelRangeEnd", "w:customXmlMoveFromRangeStart", "w:customXmlMoveFromRangeEnd",
+    "w:customXmlMoveToRangeStart", "w:customXmlMoveToRangeEnd"))
+#: what replace_paragraph_text takes out and replaces
+_REWRITTEN = frozenset(qn(t) for t in ("w:r", "w:hyperlink", "w:ins"))
+_MATH_T = "{http://schemas.openxmlformats.org/officeDocument/2006/math}t"
+_TEXT_TAGS = (qn("w:t"), qn("w:delText"), qn("w:instrText"), qn("w:delInstrText"), _MATH_T)
+#: what a paragraph child holds, for the refusal; the tracked ones are named apart
+_KEPT_KINDS = {"fldSimple": "a field", "smartTag": "a smart tag", "customXml": "custom XML markup",
+               "oMath": "an equation", "oMathPara": "an equation",
+               "del": "text deleted with Track Changes on", "moveFrom": "text moved away with Track Changes on",
+               "moveTo": "text moved in with Track Changes on"}
+_TRACKED_KINDS = ("del", "moveFrom", "moveTo")
+
+
+def _holds_text(el: etree._Element) -> bool:
+    return any(t.text for t in el.iter(*_TEXT_TAGS))
+
+
+def control_refusal(index: int, name: str | None, shown: str | None) -> str:
+    """The refusal of set_paragraph_text for a paragraph that holds a content
+    control, on a closed file and on a document open in Word alike."""
+    what = f"the content control {name!r}" if name else "a content control"
+    if shown:
+        what += f" (showing {shown!r})"
+    return (f"paragraph {index} holds {what}. set_paragraph_text does not change a content control, and "
+            "rewriting the paragraph would leave or lose the control's text. Nothing was changed. Change the "
+            "control with word_media set_content_control or set_form_fields, which also write the value it is "
+            "bound to, and the words beside it with search_and_replace.")
+
+
+def _kept_content_refusal(p: etree._Element, index: int) -> str | None:
+    """The refusal for a paragraph holding something set_paragraph_text would
+    leave beside the new text or lose: a content control anywhere in it (one
+    inside a text box or a tracked insertion too, and an empty one), a text
+    box its runs carry, or any other element holding text the swap does not
+    rewrite (a simple field, tracked deleted or moved text, a smart tag,
+    custom XML, an equation). None when the swap replaces everything."""
+    from ..core import boundstore
+
+    for child in p:
+        if not isinstance(child.tag, str) or child.tag in _INERT:
+            continue
+        sdt = child if child.tag == qn("w:sdt") else next(child.iter(qn("w:sdt")), None)
+        if sdt is not None:
+            pr = sdt.find(qn("w:sdtPr"))
+            name = next((el.get(qn("w:val")) for el in ((pr.find(qn("w:alias")), pr.find(qn("w:tag")))
+                         if pr is not None else ()) if el is not None and el.get(qn("w:val"))), None)
+            return control_refusal(index, name, boundstore.shown_text(sdt))
+        if child.tag in _REWRITTEN:
+            box = next(child.iter(qn("w:txbxContent")), None)
+            if box is not None and _holds_text(box):
+                return (f"paragraph {index} carries a text box, which rewriting the paragraph would delete "
+                        "with its text. Nothing was changed. Change the paragraph's words with "
+                        "search_and_replace.")
+            continue
+        if not _holds_text(child):
+            continue
+        local = etree.QName(child).localname
+        kind = _KEPT_KINDS.get(local, "other content")
+        if local in _TRACKED_KINDS:
+            return (f"paragraph {index} holds {kind}, which rewriting the paragraph would leave behind as a "
+                    "tracked change. Nothing was changed. Accept or reject the paragraph's tracked changes "
+                    "first (word_review resolve_revisions), or change its words with search_and_replace.")
+        return (f"paragraph {index} holds {kind}, which set_paragraph_text does not replace, so its text "
+                "would stay beside the new text. Nothing was changed. Change the paragraph's words with "
+                "search_and_replace.")
+    return None
+
+
+_FLDCHAR, _FLDCHAR_TYPE, _TXBX_CONTENT, _PARA = (qn("w:fldChar"), qn("w:fldCharType"), qn("w:txbxContent"),
+                                                 qn("w:p"))
+
+
+def spanning_field_refusal(body: etree._Element, p: etree._Element, index: int) -> str | None:
+    """The refusal of set_paragraph_text for a paragraph that is part of a
+    field whose result runs over more than one paragraph (a table of
+    contents, of figures or of authorities, an index, or any field whose
+    result holds paragraph breaks): the paragraph with its begin, the one
+    with its end, or one between them. Rewriting it cuts the field: Word
+    then shows the field's code as text, and on a document open in Word
+    the whole field went, with the paragraphs it held. A field that begins
+    and ends in one paragraph is replaced with the rest of it, as before; a
+    begin with no end, or an end with no begin, spans nothing. Text-box
+    paragraphs are a story of their own and left out. The same check runs
+    on a closed file and, on Word's XML of it, on a document open in Word."""
+    paras = [el for el in body.iter(_PARA)
+             if not any(a.tag == _TXBX_CONTENT for a in el.iterancestors())]
+    order = {el: n for n, el in enumerate(paras)}
+    target = order.get(p)
+    if target is None:
+        return None
+    open_at: list[int] = []
+    for fc in body.iter(_FLDCHAR):
+        at = order.get(next(fc.iterancestors(_PARA), None))
+        if at is None:
+            continue  # in a text box: a story of its own
+        kind = fc.get(_FLDCHAR_TYPE)
+        if kind == "begin":
+            open_at.append(at)
+        elif kind == "end" and open_at:
+            first = open_at.pop()
+            if first != at and first <= target <= at:
+                return (f"paragraph {index} is part of a field whose result runs over more than one "
+                        "paragraph, such as a table of contents, of figures or of authorities, or an "
+                        "index. Rewriting the paragraph would cut the field, and Word would then show "
+                        "the field's code as text or drop the paragraphs around it. Nothing was "
+                        "changed. To change what the field shows, change what it is made from (the "
+                        "headings or captions it lists) and update the field in Word, or on the closed "
+                        "file with word_app com_refresh_fields.")
+        if at > target and not open_at:
+            break
+    return None
+
+
 def replace_paragraph_text(
     pkg: DocxPackage, index: int, new_text: str, *, expect: str | None = None
 ) -> dict:
@@ -641,23 +940,26 @@ def replace_paragraph_text(
 
     current = paragraph_text(p)
     if expect is not None and expect not in current:
-        raise WordMcpError(
+        raise GuardTripped(
             f"paragraph {index} does not contain the expected text "
             f"{expect[:80]!r}; its current text begins: {current[:120]!r}. "
             "Paragraph indices shift after insert/delete operations - "
             "re-read with get_text, or use search_and_replace for "
             "text-anchored replacement. Nothing was changed."
         )
+    # The swap takes out the runs, links and tracked insertions; anything else
+    # that holds text would stay beside the new text or go with no word, so
+    # the call refuses before it changes anything.
+    refusal = _kept_content_refusal(p, index) or spanning_field_refusal(pkg.body(), p, index)
+    if refusal:
+        raise UnsupportedStructure(refusal)
     first_rpr = None
     first_run = p.find(qn("w:r"))
     if first_run is not None:
         rpr = first_run.find(qn("w:rPr"))
         if rpr is not None:
             first_rpr = copy.deepcopy(rpr)
-    for r in p.findall(qn("w:r")):
-        p.remove(r)
-    for wrapper in p.findall(qn("w:hyperlink")) + p.findall(qn("w:ins")):
-        p.remove(wrapper)
+    _take_out_text(p)
     run = etree.SubElement(p, qn("w:r"))
     if first_rpr is not None:
         run.append(first_rpr)
@@ -803,6 +1105,90 @@ def _check_keys(fmt: dict, allowed: set, what: str) -> None:
         )
 
 
+#: Formatting keys whose value is a number of points. A value sent as text
+#: used to be repeated, not read: `"14" * 2` is "1414", so size_pt "14" wrote
+#: a 707 pt font, and "14pt" answered int() of '14pt14pt'.
+POINT_KEYS = ("size_pt", "char_spacing_pt", "kerning_pt", "position_pt",
+              "space_before_pt", "space_after_pt", "indent_left_pt",
+              "indent_right_pt", "first_line_indent_pt")
+
+_POINTS_TEXT = re.compile(r"\s*([+-]?\d+(?:\.\d+)?)\s*(?:pt)?\s*", re.IGNORECASE)
+
+
+def _plain_number(x: float):
+    """28.0 reads as 28; 11.5 stays 11.5."""
+    return int(x) if float(x).is_integer() else float(x)
+
+
+#: Word's own limits, in points. A page, a margin, an indent, a tab stop or
+#: a column is at most 22 inches (1584 pt); a font size is 1 to 1638 pt.
+PAGE_PT_MAX = 1584
+SIZE_PT_MIN, SIZE_PT_MAX = 1, 1638
+
+
+def _shown(value) -> str:
+    """The value as the caller sent it, cut short if it is long."""
+    text = repr(value)
+    return text if len(text) <= 40 else text[:37] + "..."
+
+
+def as_points(key: str, value, low: float | None = None, high: float | None = None):
+    """A number of points from a number, or from text that is one with an
+    optional "pt" unit ("14", "14pt", " 14.5 PT "). Anything else refuses in
+    plain words, naming the key; so does a number outside low..high when
+    the bounds are given."""
+    points = None
+    if isinstance(value, str):
+        m = _POINTS_TEXT.fullmatch(value)
+        if m:
+            points = _plain_number(float(m.group(1)))
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        if value == value and value not in (float("inf"), float("-inf")):
+            points = value
+    if points is None:
+        raise WordMcpError(
+            f"{key} must be a number of points (for example 12 or 11.5), got {_shown(value)}")
+    if low is not None and high is not None and not low <= points <= high:
+        raise WordMcpError(
+            f"{key} must be from {low:g} to {high:g} points (Word's limits), got {_shown(value)}")
+    return points
+
+
+def coerce_point_texts(fmt: dict) -> dict:
+    """A copy of a formatting dict with every points value that arrived as
+    text ("14pt") turned into its number. A value that is not a number of
+    points is left as it is, for the key's own check to refuse."""
+    out = dict(fmt)
+    for key in POINT_KEYS:
+        v = out.get(key)
+        if isinstance(v, str) and _POINTS_TEXT.fullmatch(v):
+            out[key] = as_points(key, v)
+    return out
+
+
+#: The character-formatting keys that are points, with Word's limits.
+CHAR_POINT_LIMITS = {
+    "size_pt": (SIZE_PT_MIN, SIZE_PT_MAX),
+    "char_spacing_pt": (-PAGE_PT_MAX, PAGE_PT_MAX),
+    "kerning_pt": (0, SIZE_PT_MAX),
+    "position_pt": (-PAGE_PT_MAX, PAGE_PT_MAX),
+}
+
+
+def check_char_points(fmt: dict) -> dict:
+    """The character-formatting dict with its points keys as numbers (text
+    such as "14pt" read; anything that is no number of points, or is
+    outside Word's limits, refused). The file route (_apply_fmt) and the
+    live route share it."""
+    if not any(k in fmt for k in CHAR_POINT_LIMITS):
+        return fmt
+    out = dict(fmt)
+    for key, (low, high) in CHAR_POINT_LIMITS.items():
+        if key in out:
+            out[key] = as_points(key, out[key], low, high)
+    return out
+
+
 def _make_rpr(fmt: dict, *, explicit_off: bool = False) -> etree._Element:
     rpr = etree.Element(qn("w:rPr"))
     _apply_fmt(rpr, fmt, explicit_off=explicit_off)
@@ -822,6 +1208,7 @@ def _apply_fmt(
     run falls back to its style; a STYLE definition must state the off, or
     it inherits the property from its parent and the call is a silent no-op."""
     _check_keys(fmt, _CHAR_FMT_KEYS, "character-formatting")
+    fmt = check_char_points(fmt)
     _sort_rpr(rpr)
     for key, tag in _TOGGLES.items():
         if key in fmt:
@@ -845,6 +1232,9 @@ def _apply_fmt(
             rfonts = _rpr_get_or_add(rpr, "rFonts")
         for attr in ("w:ascii", "w:hAnsi", "w:cs"):
             rfonts.set(qn(attr), fmt["font"])
+        # a theme font attribute beside a named font wins in Word, so a
+        # heading styled from the theme kept rendering in the theme font.
+        drop_theme_fonts(rfonts)
     if "size_pt" in fmt:
         for tag in ("w:sz", "w:szCs"):
             el = rpr.find(qn(tag))
@@ -855,7 +1245,12 @@ def _apply_fmt(
         el = rpr.find(qn("w:color"))
         if el is None:
             el = _rpr_get_or_add(rpr, "color")
-        el.set(qn("w:val"), fmt["color"].lstrip("#"))
+        from ..core.colors import hex6
+
+        el.set(qn("w:val"), hex6(fmt["color"], allow_auto=True))
+        # The same class: a theme colour beside the value wins in Word.
+        for attr in ("w:themeColor", "w:themeTint", "w:themeShade"):
+            el.attrib.pop(qn(attr), None)
     if "highlight" in fmt:
         el = rpr.find(qn("w:highlight"))
         if el is None:
@@ -916,19 +1311,112 @@ def _apply_fmt(
         )
 
 
+def text_matches(pkg: DocxPackage, find: str) -> list[tuple]:
+    """Every match of find in document order, body and table cells alike:
+    [(paragraph element, body index or None, start, end)]. The one matcher
+    behind the find-addressed ops, so their counts agree."""
+    _keepalive = [(el, idx) for kind, idx, el in body_items(pkg) if kind == "paragraph"]
+    body_idx = {id(el): idx for el, idx in _keepalive}
+    out = []
+    for p in pkg.root().iter(qn("w:p")):
+        text, _ = _runmap.build_map(p)
+        for m in re.finditer(re.escape(find), text):
+            out.append((p, body_idx.get(id(p)), m.start(), m.end()))
+    del _keepalive
+    return out
+
+
+def require_unique(pkg: DocxPackage, find: str, occurrence, *, what: str = "find") -> int:
+    """The occurrence to act on. Given, it is used as is. Omitted, the
+    text must match exactly once: several matches refuse AMBIGUOUS_LOCATION
+    listing every candidate (the rule the server instructions state), where
+    the op used to act on the first one silently."""
+    if occurrence is not None:
+        return occurrence
+    matches = text_matches(pkg, find)
+    if len(matches) > 1:
+        raise ambiguous_text(find, matches, what=what)
+    return 1
+
+
+def match_entry(n: int, p, idx, start: int, end: int) -> dict:
+    """One match as the ambiguity refusal and the results list it: its
+    occurrence number, where it is, and the words around it."""
+    text, _ = _runmap.build_map(p)
+    lo, hi = max(0, start - 30), min(len(text), end + 30)
+    entry = {"occurrence": n, "context": ("..." if lo else "") + text[lo:hi]
+             + ("..." if hi < len(text) else "")}
+    if idx is not None:
+        entry["paragraph"] = idx
+    else:
+        entry["location"] = "table cell"
+    return entry
+
+
+def ambiguous_text(find: str, matches: list[tuple], *, what: str = "find"):
+    from ..core.errors import AmbiguousTarget
+
+    listed = [match_entry(n, p, idx, start, end)
+              for n, (p, idx, start, end) in enumerate(matches[:25], start=1)]
+    # the model answered this refusal by picking an
+    # occurrence itself and told the user nothing; it now says to ask.
+    exc = AmbiguousTarget(
+        f"{what} {find!r} matches {len(matches)} places; pass occurrence "
+        "(1-based, document order) to pick one"
+        + (", or occurrence='all'" if what == "find" else "")
+        + ". If the user's words do not say which one, ask the user before "
+        "choosing; the places are listed in error.matches"
+    )
+    exc.matches = listed
+    return exc
+
+
 def format_text(
     pkg: DocxPackage,
     *,
     paragraph_index: int | None = None,
     find: str | None = None,
-    occurrence: int = 1,
+    occurrence: int | str | None = 1,
     formatting: dict,
 ) -> dict:
     """Character-range formatting. Target either (paragraph_index + find) to
     format a substring, paragraph_index alone to format the whole paragraph,
-    or find alone (searches the whole body; `occurrence` picks which match)."""
+    or find alone (searches the whole body; `occurrence` picks which match,
+    'all' takes every match, and None refuses an ambiguous find)."""
     if find is None and paragraph_index is None:
         raise WordMcpError("need paragraph_index, find, or both")
+    if occurrence is None or occurrence == "all":
+        if find is None:
+            occurrence = 1
+        else:
+            if paragraph_index is not None:
+                p = _body_paragraph(pkg, paragraph_index)
+                text, _ = _runmap.build_map(p)
+                spans = [(p, paragraph_index, m.start(), m.end())
+                         for m in re.finditer(re.escape(find), text)]
+            else:
+                spans = text_matches(pkg, find)
+            if occurrence is None and len(spans) > 1:
+                raise ambiguous_text(find, spans)
+            if occurrence == "all" and spans:
+                _check_keys(formatting, _CHAR_FMT_KEYS, "character-formatting")
+                done = []
+                for p, idx, start, end in spans:
+                    for run in _runmap.split_for_range(p, start, end):
+                        rpr = run.find(qn("w:rPr"))
+                        if rpr is None:
+                            rpr = etree.Element(qn("w:rPr"))
+                            run.insert(0, rpr)
+                        _apply_fmt(rpr, formatting)
+                    loc = {"start": start, "end": end}
+                    if idx is not None:
+                        loc["paragraph"] = idx
+                    else:
+                        loc["location"] = "table cell"
+                    done.append(loc)
+                pkg.mark_dirty()
+                return {"formatted": done, "count": len(done)}
+            occurrence = 1
 
     if paragraph_index is not None:
         candidates: list[tuple[etree._Element, int | None]] = [
@@ -975,7 +1463,20 @@ def format_text(
                     loc["paragraph"] = idx
                 else:
                     loc["location"] = "table cell"
-                return {"formatted": loc}
+                # say WHICH text changed, not only
+                # an index, and list the matches left as they were.
+                loc["where"] = f"body paragraph {idx}" if idx is not None else "a table cell"
+                loc["paragraph_text"] = _snippet(text)
+                out = {"formatted": loc}
+                if find is not None and paragraph_index is None:
+                    others = [match_entry(n, mp, midx, ms, me)
+                              for n, (mp, midx, ms, me) in enumerate(_all_matches(candidates, find), start=1)
+                              if n != occurrence]
+                    if others:
+                        out["other_matches_unchanged"] = others[:25]
+                        out["note"] = (f"{find!r} also appears in {len(others)} other place(s), "
+                                       "left unchanged (listed); tell the user if they may have meant one of them")
+                return out
     raise TargetNotFound(
         f"occurrence {occurrence} of {find!r} not found"
         + (
@@ -984,6 +1485,18 @@ def format_text(
             else " anywhere in the document (body and table cells searched)"
         )
     )
+
+
+def _snippet(text: str, limit: int = 80) -> str:
+    return text if len(text) <= limit else text[:limit - 3] + "..."
+
+
+def _all_matches(candidates, find: str) -> list[tuple]:
+    out = []
+    for p, idx in candidates:
+        text, _ = _runmap.build_map(p)
+        out += [(p, idx, m.start(), m.end()) for m in re.finditer(re.escape(find), text)]
+    return out
 
 
 def format_paragraphs(
@@ -1027,7 +1540,8 @@ _ALIGN = {"left": "left", "center": "center", "right": "right", "justify": "both
 
 # Numeric bounds mirroring Word's own UI limits (Word caps spacing and
 # indents at 1584pt / 22in and line-spacing multiples at 132). Out-of-range
-# values used to ride through into undefined rendering: negative indents, 99999pt spacing.
+# values used to ride through into undefined rendering:
+# negative indents, 99999pt spacing.
 _PT_MAX = 1584.0
 _LINE_SPACING_MIN, _LINE_SPACING_MAX = 0.06, 132.0
 
@@ -1036,9 +1550,37 @@ def _num_ok(v) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool)
 
 
+_TAB_KEYS = ("position_pt", "alignment", "leader")
+
+
+def tab_stop_positions(stops) -> list:
+    """Each tab stop's position as a number of points, checked: a list of
+    {position_pt, alignment?, leader?}, the position a number of points
+    (text such as "72pt" is read) within Word's -1584 to 1584."""
+    if not isinstance(stops, list):
+        raise WordMcpError(
+            "tab_stops takes a list of {position_pt, alignment?, leader?} objects")
+    out = []
+    for i, stop in enumerate(stops):
+        if not isinstance(stop, dict) or "position_pt" not in stop:
+            raise WordMcpError(
+                f"tab_stops[{i}] needs position_pt (a number of points); each "
+                "stop is {position_pt, alignment?, leader?}")
+        unknown = sorted(set(stop) - set(_TAB_KEYS))
+        if unknown:
+            raise WordMcpError(
+                f"tab_stops[{i}] has unknown key(s) {unknown}; a stop takes "
+                "position_pt, alignment and leader")
+        out.append(as_points(f"tab_stops[{i}].position_pt", stop["position_pt"],
+                             -PAGE_PT_MAX, PAGE_PT_MAX))
+    return out
+
+
 def validate_paragraph_numeric(formatting: dict) -> None:
     """Range-check the numeric paragraph-formatting keys; raises with the
     valid bounds named. Shared by the file and live paths."""
+    if "tab_stops" in formatting:
+        tab_stop_positions(formatting["tab_stops"])
     for key in ("space_before_pt", "space_after_pt"):
         if key in formatting:
             v = formatting[key]
@@ -1136,7 +1678,9 @@ def apply_paragraph_format(p: etree._Element, formatting: dict) -> None:
         shd = _ppr_get_or_add(ppr, "shd")
         shd.set(qn("w:val"), "clear")
         shd.set(qn("w:color"), "auto")
-        shd.set(qn("w:fill"), formatting["shading"].lstrip("#"))
+        from ..core.colors import hex6
+
+        shd.set(qn("w:fill"), hex6(formatting["shading"], what="shading"))
     if "borders" in formatting:
         spec = formatting["borders"]
         sides = (
@@ -1163,7 +1707,8 @@ def apply_paragraph_format(p: etree._Element, formatting: dict) -> None:
             tabs.remove(child)
         leaders = {"none", "dot", "hyphen", "underscore", "middleDot"}
         aligns = {"left", "center", "right", "decimal", "bar"}
-        for stop in formatting["tab_stops"]:
+        positions = tab_stop_positions(formatting["tab_stops"])
+        for stop, position in zip(formatting["tab_stops"], positions):
             align = stop.get("alignment", "left")
             leader = stop.get("leader", "none")
             if align not in aligns:
@@ -1174,7 +1719,7 @@ def apply_paragraph_format(p: etree._Element, formatting: dict) -> None:
             t.set(qn("w:val"), align)
             if leader != "none":
                 t.set(qn("w:leader"), leader)
-            t.set(qn("w:pos"), str(int(stop["position_pt"] * 20)))
+            t.set(qn("w:pos"), str(int(position * 20)))
     if any(
         k in formatting
         for k in ("space_before_pt", "space_after_pt", "line_spacing")
@@ -1252,18 +1797,25 @@ def ensure_heading_style(pkg: DocxPackage, level: int) -> str:
     document lacks it. Word renders a pStyle reference to an undefined style as
     Normal text, so inserting headings without this is a silent failure."""
     from .read import list_styles
+    from .styleident import identity, style_id
 
+    # The document's own Heading style first, by name (a localized
+    # file calls it "berschrift1" or "1").
+    own = identity(pkg).id_of(f"heading{level}")
+    if own is not None:
+        return own
     styles = list_styles(pkg)
     for s in styles:
-        if s["id"] == f"Heading{level}" or s["name"] == f"heading {level}":
+        if s["id"] == f"Heading{level}" or (s["name"] or "").lower() == f"heading {level}":
             return s["id"]
+    normal = style_id(pkg, "normal")
     root = pkg.root("word/styles.xml")
     style = etree.SubElement(root, qn("w:style"))
     style.set(qn("w:type"), "paragraph")
     style.set(qn("w:styleId"), f"Heading{level}")
     etree.SubElement(style, qn("w:name")).set(qn("w:val"), f"heading {level}")
-    etree.SubElement(style, qn("w:basedOn")).set(qn("w:val"), "Normal")
-    etree.SubElement(style, qn("w:next")).set(qn("w:val"), "Normal")
+    etree.SubElement(style, qn("w:basedOn")).set(qn("w:val"), normal)
+    etree.SubElement(style, qn("w:next")).set(qn("w:val"), normal)
     ppr = etree.SubElement(style, qn("w:pPr"))
     etree.SubElement(ppr, qn("w:keepNext"))
     spacing = etree.SubElement(ppr, qn("w:spacing"))
@@ -1355,25 +1907,50 @@ def change_case(
     return {"transform": transform, "paragraphs_changed": changed}
 
 
+def resolve_style(pkg: DocxPackage, style: str, *, kind: str = "paragraph",
+                  create_heading: bool = True) -> str:
+    """The ONE style resolver for every op that takes a style. A style
+    id ("Heading2") or display name ("Heading 2", which Word and the live
+    route show), case-insensitive; Heading 1-9 are created when the document
+    lacks them. An unknown name refuses NOT_FOUND with the nearest names,
+    where it used to be written as a dangling reference that Word renders
+    as Normal."""
+    import difflib
+
+    from .read import list_styles
+
+    if not isinstance(style, str) or not style.strip():
+        raise WordMcpError("style must be a style id or name")
+    styles = [s for s in list_styles(pkg)
+              if s["id"] and (s["type"] in (None, kind))]
+    by_id = {s["id"]: s["id"] for s in styles}
+    if style in by_id:
+        return style
+    for s in styles:
+        if s["name"] == style:
+            return s["id"]
+    folded = style.strip().lower()
+    for s in styles:
+        if s["id"].lower() == folded or (s["name"] or "").lower() == folded:
+            return s["id"]
+    m = re.fullmatch(r"heading\s?([1-9])", folded)
+    if m and kind == "paragraph" and create_heading:
+        return ensure_heading_style(pkg, int(m.group(1)))
+    names = sorted({n for s in styles for n in (s["id"], s["name"]) if n})
+    near = difflib.get_close_matches(style, names, n=3, cutoff=0.6)
+    raise TargetNotFound(
+        f"{kind} style {style!r} is not defined in this document"
+        + (f"; did you mean {near}?" if near else "")
+        + f" Available {kind} styles: {sorted(by_id)[:30]}"
+        + (f" and {len(by_id) - 30} more (get_styles lists every one)" if len(by_id) > 30 else "")
+    )
+
+
 def apply_style(pkg: DocxPackage, indices: list[int], style: str) -> dict:
     """Apply a paragraph style by id or name to a batch of paragraphs.
     Heading1-9 are auto-created if the document does not define them."""
-    from .read import list_styles
-
-    styles = list_styles(pkg)
-    by_id = {s["id"] for s in styles}
-    by_name = {s["name"]: s["id"] for s in styles if s["name"]}
-    style_id = style if style in by_id else by_name.get(style)
-    if style_id is None:
-        m = re.fullmatch(r"[Hh]eading\s?([1-9])", style)
-        if m:
-            style_id = ensure_heading_style(pkg, int(m.group(1)))
-    if style_id is None:
-        raise TargetNotFound(
-            f"style {style!r} not defined in this document; "
-            f"available paragraph styles: "
-            f"{sorted(s['id'] for s in styles if s['type'] == 'paragraph')[:30]}"
-        )
+    style_id = resolve_style(pkg, style)
+    styled = []
     for index in indices:
         p = _body_paragraph(pkg, index)
         ppr = p.find(qn("w:pPr"))
@@ -1381,9 +1958,14 @@ def apply_style(pkg: DocxPackage, indices: list[int], style: str) -> dict:
             ppr = etree.Element(qn("w:pPr"))
             p.insert(0, ppr)
         pstyle = ppr.find(qn("w:pStyle"))
+        was = pstyle.get(qn("w:val")) if pstyle is not None else None
         if pstyle is None:
             pstyle = etree.Element(qn("w:pStyle"))
             ppr.insert(0, pstyle)
         pstyle.set(qn("w:val"), style_id)
+        text, _ = _runmap.build_map(p)
+        # a bare index hid that paragraph 4 was the
+        # "Results" heading, not the quote the model meant.
+        styled.append({"index": index, "text": _snippet(text), "was": was or "Normal"})
     pkg.mark_dirty()
-    return {"styled_paragraphs": indices, "style_id": style_id}
+    return {"styled_paragraphs": indices, "style_id": style_id, "styled": styled}

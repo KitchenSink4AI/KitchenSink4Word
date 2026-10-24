@@ -1,6 +1,7 @@
-"""v2 delete_element ops: image / chart / bookmark / hyperlink.
+"""v2 delete_element parity-gap ops: image / chart / bookmark / hyperlink.
 
-Ops-layer only; the delete_element server multiplex dispatches to them.
+These four deletions did not exist in v1.6. Ops-layer only; the delete_element
+server multiplex dispatches to them.
 
 Self-contained: documents are built on the fly with python-docx plus the
 package's own ops; assertions parse our own output structurally.

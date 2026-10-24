@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+
 from lxml import etree
 
 from ..core.errors import TargetNotFound, WordMcpError
@@ -72,7 +74,10 @@ def _sectpr_get_or_add(sp: etree._Element, local: str) -> etree._Element:
 
 def _sect_prs(pkg: DocxPackage) -> list[etree._Element]:
     """All sectPr elements in document order (paragraph-level ones first, the
-    body-final one last)."""
+    body-final one last). A body with no final sectPr still has its last
+    section, as Word counts it (a bare package has one section): an empty
+    one is put at the end of the body, which Word reads as that section
+    with Word's default page setup. It is written only if the call saves."""
     body = pkg.body()
     out = [
         sp
@@ -81,8 +86,9 @@ def _sect_prs(pkg: DocxPackage) -> list[etree._Element]:
         if sp is not None
     ]
     final = body.find(qn("w:sectPr"))
-    if final is not None:
-        out.append(final)
+    if final is None:
+        final = etree.SubElement(body, qn("w:sectPr"))
+    out.append(final)
     return out
 
 
@@ -114,9 +120,13 @@ def list_sections(pkg: DocxPackage) -> list[dict]:
 
 
 def get_headers_footers(pkg: DocxPackage) -> dict:
-    """Text of every header/footer part."""
+    """Text of every header/footer part, the sections that use it, and its
+    pictures and tables."""
     import re as _re
 
+    from .stories import describe_part, references
+
+    refs = references(pkg)
     out = {"headers": [], "footers": []}
     for name in pkg.part_names():
         m = _re.fullmatch(r"word/(header|footer)(\d+)\.xml", name)
@@ -132,9 +142,14 @@ def get_headers_footers(pkg: DocxPackage) -> dict:
             "PAGE" in (fs.get(qn("w:instr")) or "")
             for fs in pkg.root(name).iter(qn("w:fldSimple"))
         )
-        out[m.group(1) + "s"].append(
-            {"part": name, "text": text, "has_page_number_field": has_page_field}
-        )
+        entry = {"part": name, "text": text, "has_page_number_field": has_page_field}
+        # which sections show this part, and what it holds beyond text.
+        entry["sections"] = refs.get(name, [])
+        if not entry["sections"]:
+            # no section shows this part; Word never displays it.
+            entry["orphan"] = True
+        entry.update(describe_part(pkg, name))
+        out[m.group(1) + "s"].append(entry)
     return out
 
 
@@ -144,7 +159,7 @@ def _next_part_number(pkg: DocxPackage, prefix: str) -> int:
     nums = [
         int(m.group(1))
         for name in pkg.part_names()
-        for m in [_re.fullmatch(rf"word/{prefix}(\d+)\.xml", name)]
+        for m in [_re.fullmatch(rf"word/{prefix}(\d+)\.xml", name, _re.IGNORECASE)]
         if m
     ]
     return max(nums, default=0) + 1
@@ -197,8 +212,19 @@ def set_columns(
 ) -> dict:
     """Multi-column text layout for a section. Equal widths by default;
     widths_pt gives explicit per-column widths (len must equal count)."""
-    if not 1 <= count <= 45:
-        raise WordMcpError("count must be 1-45")
+    from .text import PAGE_PT_MAX, as_points
+
+    if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= 45:
+        raise WordMcpError(f"count must be a whole number from 1 to 45, got {count!r}")
+    # Text such as "18" or "18pt" is read as points, never repeated.
+    space_pt = as_points("space_pt", space_pt, 0, PAGE_PT_MAX)
+    if widths_pt is not None:
+        if not isinstance(widths_pt, list):
+            raise WordMcpError("widths_pt takes a list of widths in points, one per column")
+        widths_pt = [as_points(f"widths_pt[{i}]", w) for i, w in enumerate(widths_pt)]
+        if any(w <= 0 for w in widths_pt):
+            raise WordMcpError("column widths must be positive")
+        widths_pt = [as_points(f"widths_pt[{i}]", w, 0, PAGE_PT_MAX) for i, w in enumerate(widths_pt)]
     sects = _sect_prs(pkg)
     if not 0 <= section < len(sects):
         raise TargetNotFound(f"section {section} out of range")
@@ -215,8 +241,6 @@ def set_columns(
     if widths_pt is not None:
         if len(widths_pt) != count:
             raise WordMcpError(f"widths_pt must have {count} entries")
-        if any(w <= 0 for w in widths_pt):
-            raise WordMcpError("column widths must be positive")
         cols.set(qn("w:equalWidth"), "0")
         for i, w in enumerate(widths_pt):
             col = etree.SubElement(cols, qn("w:col"))
@@ -227,13 +251,21 @@ def set_columns(
     return {"section": section, "columns": count, "separator": separator}
 
 
+def _hf_style(pkg: DocxPackage, kind: str) -> str:
+    """The document's own header or footer style ID, found by name (German
+    Word calls it "Kopfzeile"); Word's English ID when undefined."""
+    from .styleident import style_id
+
+    return style_id(pkg, kind)
+
+
 def _make_hf_paragraph(
     kind: str, text: str, *, alignment: str = "center", page_field: bool = False,
-    x_of_y: bool = False,
+    x_of_y: bool = False, style: str | None = None,
 ) -> etree._Element:
     p = etree.Element(qn("w:p"))
     ppr = etree.SubElement(p, qn("w:pPr"))
-    etree.SubElement(ppr, qn("w:pStyle")).set(qn("w:val"), _HDR_FTR[kind]["style"])
+    etree.SubElement(ppr, qn("w:pStyle")).set(qn("w:val"), style or _HDR_FTR[kind]["style"])
     jc = etree.SubElement(ppr, qn("w:jc"))
     jc.set(
         qn("w:val"),
@@ -278,10 +310,17 @@ def set_header_footer(
     alignment: str = "center",
     include_page_number: bool = False,
     x_of_y: bool = False,
+    replace_content: bool = False,
 ) -> dict:
     """Set a section's header or footer text. An existing referenced part is
     rewritten; otherwise a new part is created and referenced. ref_type
-    'first'/'even' additionally flip the matching section/settings switches."""
+    'first'/'even' additionally flip the matching section/settings switches.
+
+    Rewriting the part used to delete
+    whatever else it held (the letterhead's logo and layout table) and
+    answer ok. A part holding pictures, tables, text boxes, content controls
+    or fields the new text does not bring back is now refused, naming what
+    would go, unless replace_content=True; watermarks are kept either way."""
     if kind not in _HDR_FTR:
         raise WordMcpError("kind must be 'header' or 'footer'")
     if ref_type not in _REF_TYPES:
@@ -293,6 +332,10 @@ def set_header_footer(
         )
     sp = sects[section]
     cfg = _HDR_FTR[kind]
+    from .stories import snapshot, split_if_shared
+
+    before = snapshot(pkg)
+    split = None
 
     existing_ref = next(
         (
@@ -305,21 +348,22 @@ def set_header_footer(
     paragraphs = [
         _make_hf_paragraph(
             kind, text, alignment=alignment, page_field=include_page_number,
-            x_of_y=x_of_y,
+            x_of_y=x_of_y, style=_hf_style(pkg, kind),
         )
     ]
     r_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
     if existing_ref is not None:
-        rid = existing_ref.get(f"{{{r_ns}}}id")
-        rels_root = pkg.root("word/_rels/document.xml.rels")
-        target = next(
-            (r.get("Target") for r in rels_root if r.get("Id") == rid), None
-        )
-        if target:
-            part = "word/" + target.lstrip("/")
+        part = pkg.rel_part("word/document.xml", existing_ref.get(f"{{{r_ns}}}id"))
+        if part:
+            # a part another section's own reference
+            # also names is split first, so setting this section's header
+            # does not rewrite the other section's.
+            split = split_if_shared(pkg, section, kind, ref_type, part)
+            if split:
+                part = split["part"]
             root = pkg.root(part)
             # Watermark paragraphs must survive a header/footer rewrite
-            # (an earlier bug: setting header text destroyed watermarks).
+            # (setting header text once destroyed watermarks).
             preserved = [
                 child
                 for child in list(root)
@@ -330,16 +374,65 @@ def set_header_footer(
                     )
                 )
             ]
+            would_go = _content_beyond_text(
+                [c for c in root if c not in preserved],
+                keeps_page_fields=include_page_number,
+            )
+            # A paragraph Word gives a watermark often holds the header's old
+            # text too: that text is replaced, the watermark stays. Anything
+            # else beside the watermark counts as content the rewrite deletes.
+            beside = [_beside_watermark(c) for c in preserved]
+            extra = _content_beyond_text([b[0] for b in beside if b[0] is not None],
+                                         keeps_page_fields=include_page_number)
+            for key, n in extra.items():
+                would_go[key] = would_go.get(key, 0) + n
+            replaced_text = any(b[1] for b in beside)
+            if would_go and not replace_content:
+                from ..core.errors import WouldRemoveContent
+
+                held = _held_plain(would_go)
+                raise WouldRemoveContent(
+                    f"the {kind} holds {held} as well as text, and "
+                    f"set_header_footer replaces the whole {kind}. Nothing was "
+                    f"changed. To change words in it and keep the rest, use "
+                    f"word_edit search_and_replace with scope='headers' (it "
+                    f"covers footers too). To add text, use word_edit "
+                    f"insert_paragraphs with location "
+                    f'{{"{kind}": {{"section": {section}, "ref_type": "{ref_type}"}}}}'
+                    f". replace_content=true DELETES {held}; use it only if the "
+                    f"user asked for them to be removed.",
+                    details={"part": part, "would_remove": would_go},
+                )
             for child in list(root):
                 root.remove(child)
             for wm in preserved:
+                _keep_only_watermark(wm)
                 root.append(wm)
             for p in paragraphs:
                 root.append(p)
             pkg.mark_dirty(part)
             _flip_type_switches(pkg, sp, ref_type)
-            return {"set": kind, "section": section, "type": ref_type, "part": part}
+            out = {"set": kind, "section": section, "type": ref_type, "part": part}
+            if preserved:
+                out["watermark_kept"] = True
+                if replaced_text:
+                    out["note"] = (f"The {kind} also held a watermark. It was kept; the {kind}'s old "
+                                   "text, which sat in the same paragraph, was replaced by the new text.")
+            if split:
+                out["split_from"] = split["split_from"]
+                out["other_sections_unchanged"] = split["other_sections_unchanged"]
+            if would_go:
+                out["removed"] = would_go
+                out["warning"] = (
+                    f"Deleted the {kind}'s {_held_plain(would_go)} (replace_content=true). "
+                    "Tell the user what was removed.")
+            return _finish_set(pkg, out, before, section, kind, ref_type, part)
 
+    # A reference whose part the package lacks is replaced, never joined by
+    # a second reference of the same type.
+    for stale in [r for r in sp.findall(qn(cfg["ref"]))
+                  if r.get(qn("w:type"), "default") == ref_type]:
+        sp.remove(stale)
     rid = _create_part(pkg, kind, paragraphs)
     ref = etree.SubElement(sp, qn(cfg["ref"]))
     ref.set(qn("w:type"), ref_type)
@@ -349,20 +442,176 @@ def set_header_footer(
     sp.insert(0, ref)
     pkg.mark_dirty()
     _flip_type_switches(pkg, sp, ref_type)
-    return {"set": kind, "section": section, "type": ref_type, "created": True}
+    from .stories import _rid_parts
+
+    out = {"set": kind, "section": section, "type": ref_type, "created": True}
+    return _finish_set(pkg, out, before, section, kind, ref_type, _rid_parts(pkg)[rid])
+
+
+_VML_SHAPE = "{urn:schemas-microsoft-com:vml}shape"
+
+
+def _is_watermark_holder(child: etree._Element) -> bool:
+    return any((s.get("id") or "").startswith("PowerPlusWaterMarkObject")
+               for s in child.iter(_VML_SHAPE))
+
+
+def _is_properties(el: etree._Element) -> bool:
+    """pPr, rPr, sdtPr, sdtEndPr: what describes the element, not content."""
+    return isinstance(el.tag, str) and etree.QName(el).localname.endswith("Pr")
+
+
+def _is_watermark_itself(el: etree._Element) -> bool:
+    """The picture element that carries the watermark shape (or the shape):
+    the part that stays whole. A table holding one is kept whole too."""
+    return el.tag in (qn("w:pict"), qn("w:object"), _VML_SHAPE, qn("w:tbl"))
+
+
+def _beside_watermark(block: etree._Element):
+    """(a container holding what a watermark's block holds besides the
+    watermark, whether that includes text). The watermark can share its run,
+    hyperlink, content control or custom XML wrapper with the old text, so
+    this looks inside any wrapper that holds one. (None, False) when the
+    block is not a paragraph or a block-level wrapper of paragraphs."""
+    if block.tag == qn("w:tbl") or not isinstance(block.tag, str):
+        return None, False
+    rest = etree.Element(qn("w:p"))
+
+    def walk(el: etree._Element) -> None:
+        for child in el:
+            if not isinstance(child.tag, str) or _is_properties(child):
+                continue
+            if not _is_watermark_holder(child):
+                rest.append(copy.deepcopy(child))
+            elif not _is_watermark_itself(child):
+                walk(child)
+
+    walk(block)
+    has_text = any((t.text or "").strip() for t in rest.iter(qn("w:t")))
+    return rest, has_text
+
+
+def _keep_only_watermark(block: etree._Element) -> None:
+    """A watermark's block keeps its properties and the watermark itself,
+    wherever it sits (its own run, or a run, hyperlink, content control or
+    custom XML wrapper shared with other content); whatever else sat beside
+    it goes (the caller has checked that it is text, or that the caller asked
+    for replace_content). A table holding a watermark is left whole."""
+    if block.tag == qn("w:tbl"):
+        return
+
+    def prune(el: etree._Element) -> None:
+        for child in list(el):
+            if not isinstance(child.tag, str) or _is_properties(child):
+                continue
+            if not _is_watermark_holder(child):
+                el.remove(child)
+            elif not _is_watermark_itself(child):
+                prune(child)
+
+    prune(block)
+
+
+def _held_plain(would_go: dict) -> str:
+    """'1 picture (a logo or shape) and 1 table' from the would_remove counts."""
+    names = {"pictures_or_shapes": ("picture (a logo or shape)", "pictures (logos or shapes)"),
+             "tables": ("table", "tables"),
+             "content_controls": ("content control", "content controls"),
+             "fields": ("field", "fields")}
+    parts = [f"{n} {names[k][0] if n == 1 else names[k][1]}"
+             for k, n in would_go.items() if k in names]
+    return " and ".join(parts) if len(parts) < 3 else ", ".join(parts[:-1]) + " and " + parts[-1]
+
+
+def _finish_set(pkg: DocxPackage, out: dict, before: dict, section: int, kind: str,
+                ref_type: str, part: str) -> dict:
+    """Every other page keeps what it showed (a first-page
+    header used to leave page 1 with no footer, an even footer every even
+    page with no header); say which sections show the part, and warn when
+    that is more than the one asked for."""
+    from .stories import keep_pages, shown_in
+
+    kept = keep_pages(pkg, before, target=(section, kind, ref_type), target_part=part)
+    if kept:
+        out["also_created"] = kept
+    shows = shown_in(pkg, part)
+    out["part"] = part
+    out["shown_in_sections"] = shows
+    others = [s for s in shows if s != section]
+    if others:
+        names = ", ".join(str(s) for s in others)
+        note = (f"This {kind} also shows in section(s) {names}, which take it from section "
+                f"{section} (Word's Link to Previous), so they changed too. To give one of "
+                f"them a different {kind}, call set_header_footer with that section.")
+        out["warning"] = (out["warning"] + " " + note) if out.get("warning") else note
+    return out
+
+
+_PAGE_FIELDS = ("PAGE", "NUMPAGES", "SECTIONPAGES")
+
+
+def _field_codes(blocks) -> list[str]:
+    codes = []
+    for b in blocks:
+        for fs in b.iter(qn("w:fldSimple")):
+            codes.append((fs.get(qn("w:instr")) or "").strip())
+        instr, inside = [], False
+        for el in b.iter(qn("w:fldChar"), qn("w:instrText")):
+            if el.tag == qn("w:fldChar"):
+                t = el.get(qn("w:fldCharType"))
+                if t == "begin":
+                    instr, inside = [], True
+                elif t in ("separate", "end") and inside:
+                    codes.append("".join(instr).strip())
+                    inside = False
+            elif inside:
+                instr.append(el.text or "")
+    return codes
+
+
+def _content_beyond_text(blocks, *, keeps_page_fields: bool) -> dict:
+    """What a header/footer's blocks hold besides plain text: pictures and
+    shapes (text boxes included; a drawing's VML fallback is not counted
+    twice), tables, content controls and fields. A page-number field is not
+    counted when the new content brings one back."""
+    mc_fallback = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback"
+
+    def outside_fallback(el) -> bool:
+        node = el.getparent()
+        while node is not None:
+            if node.tag == mc_fallback:
+                return False
+            node = node.getparent()
+        return True
+
+    out: dict[str, int] = {}
+    drawings = sum(1 for b in blocks for el in b.iter(qn("w:drawing"), qn("w:pict"))
+                   if outside_fallback(el))
+    tables = sum(1 for b in blocks for _ in b.iter(qn("w:tbl")))
+    controls = sum(1 for b in blocks for _ in b.iter(qn("w:sdt")))
+    fields = [c for c in _field_codes(blocks)
+              if not (keeps_page_fields and c.split(" ", 1)[0].upper() in _PAGE_FIELDS)]
+    for key, n in (("pictures_or_shapes", drawings), ("tables", tables),
+                   ("content_controls", controls), ("fields", len(fields))):
+        if n:
+            out[key] = n
+    return out
 
 
 def _flip_type_switches(pkg: DocxPackage, sp: etree._Element, ref_type: str) -> None:
     if ref_type == "first":
         if sp.find(qn("w:titlePg")) is None:
-            # titlePg position: after headerReference/footerReference/footnotePr/endnotePr/type
-            sp.insert(_after_refs_index(sp), etree.Element(qn("w:titlePg")))
+            # At its schema position (after cols/vAlign/noEndnote, before
+            # textDirection/docGrid); it used to land right after pgMar.
+            _sectpr_get_or_add(sp, "titlePg")
             pkg.mark_dirty()
     elif ref_type == "even":
         if pkg.has_part("word/settings.xml"):
+            from .docsettings import ensure_setting
+
             root = pkg.root("word/settings.xml")
             if root.find(qn("w:evenAndOddHeaders")) is None:
-                root.insert(0, etree.Element(qn("w:evenAndOddHeaders")))
+                ensure_setting(root, "evenAndOddHeaders")
                 pkg.mark_dirty("word/settings.xml")
 
 
@@ -430,9 +679,16 @@ def set_page_number_format(
     """Page-number FORMAT for one section: lowerRoman for front
     matter, decimal restarting at 1 for the body, etc. Applies to PAGE fields
     in that section's headers/footers."""
+    # Values are snake_case everywhere,
+    # Word's camelCase still accepted; page-number formats were missed.
+    folded = {f.replace("_", "").lower(): f for f in _PAGE_NUM_FORMATS}
+    number_format = folded.get(str(number_format).replace("_", "").replace("-", "").lower(),
+                               number_format)
     if number_format not in _PAGE_NUM_FORMATS:
         raise WordMcpError(
-            f"number_format must be one of {sorted(_PAGE_NUM_FORMATS)}"
+            "number_format must be one of decimal, lower_roman, upper_roman, "
+            "lower_letter, upper_letter, ordinal, cardinal_text, ordinal_text, "
+            "decimal_zero"
         )
     sects = _sect_prs(pkg)
     if not 0 <= section < len(sects):
@@ -475,6 +731,11 @@ def set_line_numbering(
         return {"section": section, "line_numbering": "removed"}
     if restart not in ("continuous", "newPage", "newSection"):
         raise WordMcpError("restart must be continuous | newPage | newSection")
+    if distance_pt is not None:
+        from .text import PAGE_PT_MAX, as_points
+
+        # Text such as "18" or "18pt" is read as points, never repeated.
+        distance_pt = as_points("distance_pt", distance_pt, 0, PAGE_PT_MAX)
     ln = _sectpr_get_or_add(sp, "lnNumType")
     ln.set(qn("w:countBy"), str(count_by))
     ln.set(qn("w:start"), str(start))
@@ -515,7 +776,16 @@ def _watermark_paragraph(
     text: str, *, color: str, opacity: float, diagonal: bool, font: str,
     shape_num: int,
 ) -> etree._Element:
+    from xml.sax.saxutils import escape
+
+    from ..core import colors as _colors
+
     rotation = "rotation:315;" if diagonal else ""
+    # VML needs "#RRGGBB" (a bare hex was read as an unknown name and
+    # painted white); the text and font are attribute values, so escaped.
+    color = _colors.vml(color, what="watermark color")
+    text = escape(text, {'"': "&quot;"})
+    font = escape(font, {'"': "&quot;"})
     shape = (
         '<v:shape xmlns:v="urn:schemas-microsoft-com:vml" '
         'xmlns:o="urn:schemas-microsoft-com:office:office" '
@@ -540,8 +810,10 @@ def _watermark_paragraph(
     rpr = etree.SubElement(r, qn("w:rPr"))
     etree.SubElement(rpr, qn("w:noProof"))
     pict = etree.SubElement(r, qn("w:pict"))
-    pict.append(etree.fromstring(_WATERMARK_SHAPETYPE))
-    pict.append(etree.fromstring(shape))
+    from ..core import xmlsafe
+
+    pict.append(xmlsafe.fromstring(_WATERMARK_SHAPETYPE))
+    pict.append(xmlsafe.fromstring(shape))
     return p
 
 
@@ -559,10 +831,10 @@ def add_watermark(
     and a default header is created for sections that have none."""
     if not text.strip():
         raise WordMcpError("watermark text must be non-empty")
-    r_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
-    rels_root = pkg.root("word/_rels/document.xml.rels")
-    rid_target = {r.get("Id"): r.get("Target") for r in rels_root}
+    from ..core import colors as _colors
 
+    _colors.vml(color, what="watermark color")  # refuse before writing
+    r_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
     header_parts: set[str] = set()
     shape_num = 1
     for sp in _sect_prs(pkg):
@@ -580,17 +852,14 @@ def add_watermark(
             sp.remove(ref)
             sp.insert(0, ref)
             pkg.mark_dirty()
-            rels_root = pkg.root("word/_rels/document.xml.rels")
-            rid_target = {r.get("Id"): r.get("Target") for r in rels_root}
-            target = rid_target.get(rid)
-            if target:
-                header_parts.add("word/" + target.lstrip("/"))
+            part = pkg.rel_part("word/document.xml", rid)
+            if part:
+                header_parts.add(part)
             continue
         for ref in refs:
-            rid = ref.get(f"{{{r_ns}}}id")
-            target = rid_target.get(rid)
-            if target:
-                header_parts.add("word/" + target.lstrip("/"))
+            part = pkg.rel_part("word/document.xml", ref.get(f"{{{r_ns}}}id"))
+            if part:
+                header_parts.add(part)
 
     added = 0
     for part in sorted(header_parts):
@@ -661,6 +930,12 @@ def _section_state(sp: etree._Element) -> dict:
     return state
 
 
+#: The page sides set_section_properties takes, and Word's smallest page
+#: (0.1 inch).
+_MARGIN_SIDES = ("top", "bottom", "left", "right", "header", "footer")
+_PAGE_MIN_PT = 7.2
+
+
 def set_section_properties(
     pkg: DocxPackage,
     *,
@@ -677,6 +952,22 @@ def set_section_properties(
             f"({len(sects)} section(s), valid indices 0-{len(sects) - 1})"
         )
     sp = sects[section]
+    from .text import PAGE_PT_MAX, as_points
+
+    # Every size is checked before anything is written. Text such as "72"
+    # or "72pt" is read as points, never repeated.
+    if page_width_pt:
+        page_width_pt = as_points("page_width_pt", page_width_pt, _PAGE_MIN_PT, PAGE_PT_MAX)
+    if page_height_pt:
+        page_height_pt = as_points("page_height_pt", page_height_pt, _PAGE_MIN_PT, PAGE_PT_MAX)
+    margins = {}
+    for side, val in (margins_pt or {}).items():
+        if side not in _MARGIN_SIDES:
+            raise WordMcpError(f"unknown margin side: {side}")
+        # Top and bottom may be negative (Word then keeps the margin exactly,
+        # whatever the header or footer holds); the other sides may not.
+        low = -PAGE_PT_MAX if side in ("top", "bottom") else 0
+        margins[side] = as_points(f"margins_pt.{side}", val, low, PAGE_PT_MAX)
     changed = []
     if orientation or page_width_pt or page_height_pt:
         pgsz = sp.find(qn("w:pgSz"))
@@ -714,9 +1005,7 @@ def set_section_properties(
                 ("gutter", "0"),
             ):
                 pgmar.set(qn(f"w:{side}"), default)
-        for side, val in margins_pt.items():
-            if side not in ("top", "bottom", "left", "right", "header", "footer"):
-                raise WordMcpError(f"unknown margin side: {side}")
+        for side, val in margins.items():
             pgmar.set(qn(f"w:{side}"), str(int(val * 20)))
         changed.append("margins")
     if changed:
@@ -761,6 +1050,14 @@ def add_section_break(pkg: DocxPackage, *, after_index: int, break_type: str = "
     new_p = etree.Element(qn("w:p"))
     ppr = etree.SubElement(new_p, qn("w:pPr"))
     new_sp = _copy.deepcopy(governing)
+    # the copy used to keep the header/footer references,
+    # so the two sections named the SAME parts and setting one section's
+    # header rewrote the other's. The section before the break keeps them;
+    # the one after it takes them from it (Word's Link to Previous), which
+    # shows the same pages and shares nothing.
+    for ref in list(governing):
+        if etree.QName(ref).localname in ("headerReference", "footerReference"):
+            governing.remove(ref)
     type_el = new_sp.find(qn("w:type"))
     if type_el is None:
         type_el = etree.Element(qn("w:type"))

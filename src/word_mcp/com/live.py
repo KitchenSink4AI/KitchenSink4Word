@@ -18,11 +18,14 @@ Contract (the inverse of bridge.py, which owns invisible instances):
 from __future__ import annotations
 
 import contextlib
+import os
 import threading
 import time
 from pathlib import Path
 
+from ..core import deadline as _deadline
 from ..core.errors import (
+    DocumentLocked,
     DocumentNotOpenInWord,
     DocumentProtected,
     LiveLockTimeout,
@@ -107,7 +110,7 @@ def _dialog_note() -> str:
     COM cannot see Word's modal dialogs — the dialogs are exactly what
     blocks COM — but com/dialogs reads them off the OS window layer. A
     busy refusal that can say WHICH dialog is open turns an unactionable
-    error into an instruction."""
+    error into an instruction (matrix M1/H3)."""
     try:
         pending = _dialogs.pending_dialogs()
     except Exception:
@@ -128,7 +131,7 @@ def _classify(exc):
     """Map a com_error (or a late-bound AttributeError) to our typed errors,
     or return None if unrecognized.
 
-    AttributeError is here because of a late-bound proxy behavior. These are LATE-BOUND
+    AttributeError is here because of how late binding fails. These are LATE-BOUND
     proxies: pywin32's ``dynamic.__getattr__`` turns a property call that
     Word refused into a plain ``AttributeError: <unknown>.FullName``, with the
     HRESULT discarded. Guards that caught only ``pywintypes.com_error`` let
@@ -159,7 +162,8 @@ def _classify(exc):
         return DocumentProtected(
             "Word refused the edit because the document's editing "
             "restrictions forbid it; remove the protection in Word (or with "
-            "remove_document_protection on the closed file) and retry."
+            "word_document set_document_protection protection='none' on the "
+            "closed file) and retry."
         )
     return None
 
@@ -170,7 +174,7 @@ def _ensure_com(pythoncom):
     pywin32's CoInitialize is a no-op on an already-initialized thread
     while CoUninitialize ALWAYS decrements, so a paired call on a
     host-initialized thread destroys the host's apartment and disconnects
-    every COM proxy it holds. Calling
+    every COM proxy it holds (verified empirically). Calling
     CoInitialize unconditionally is safe (no-op when alive) and self-heals
     an apartment some OTHER code tore down; skipping CoUninitialize means
     this module can never be the one that kills the thread's COM state.
@@ -187,7 +191,7 @@ class StateGuard:
     Tools must change app/doc state ONLY through set(); restore() runs in the
     session finally and reports (not raises) anything it could not put back.
 
-    Two behaviours that concurrency testing showed are necessary:
+    Two behaviours the concurrency matrix forced:
 
     - ``restore_to`` overrides the snapshot. Snapshot-and-restore is only
       correct when the value we read really was the user's; when it was
@@ -243,7 +247,7 @@ def undo_group(app, name: str, doc=None):
     the target IS the active document; otherwise the edits are individually
     undoable and the result says so.
 
-    Crash reality: if a client dies mid-record, Word
+    Crash reality (verified): if a client dies mid-record, Word
     does NOT auto-end the record on this build — the user's own edits keep
     merging into the orphan until something ends it. We therefore close any
     orphaned record before starting ours, and word_live_repair also closes
@@ -290,6 +294,8 @@ def _winword_running() -> bool:
             capture_output=True,
             text=True,
             timeout=15,
+            stdin=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except Exception:
         return False
@@ -301,28 +307,46 @@ def _attach_app(win32com, pythoncom):
         return win32com.GetActiveObject("Word.Application")
     except Exception as exc:
         if _winword_running():
-            raise WordNotRunning(
+            err = WordNotRunning(
                 "Word is running but not attachable (it may have just "
                 "launched and not yet registered, or one side is elevated). "
                 "Click into another window once, then retry."
-            ) from exc
+            )
+            err.running = True  # callers tell this from "not running"
+            raise err from exc
         raise WordNotRunning(
             "Word is not running; live tools need the document open in Word. "
             "For closed files use the regular file-based tools."
         ) from exc
 
 
-def _find_doc_via_rot(pythoncom, win32com, target_lower: str):
+def _find_doc_via_rot(pythoncom, win32com, target_lower: str, hidden: list | None = None):
     """Multi-instance fallback: open documents register their full path as a
-    file moniker; bind to the Document directly and reach its Application."""
+    file moniker; bind to the Document directly and reach its Application.
+    Only a document open in a Word a person uses is returned; one found
+    only in a hidden Word is noted in ``hidden``."""
     for rot, moniker, name in _rot.iter_entries(pythoncom):
         if name != target_lower:
             continue
         with contextlib.suppress(Exception):
             doc = _rot.bind_document(pythoncom, win32com, rot, moniker, name)
             if doc is not None:
-                return doc.Application, doc
+                if _rot.user_can_see(doc.Application, doc):
+                    return doc.Application, doc
+                if hidden is not None:
+                    hidden.append(name)
     return None, None
+
+
+def _hidden_word_refusal(path: str) -> DocumentLocked:
+    """The answer for a document open only in a Word nobody can see."""
+    name = Path(path).name
+    return DocumentLocked(
+        f"{name} is open only in a hidden Word that a program is running in the background "
+        "(not a Word window anyone can see), so the server did not work on it there: a change "
+        "made in that copy is lost when that program closes it. Nothing was changed. Retry "
+        f"once that program has finished with {name}, or open it in Word yourself.",
+        path=str(path))
 
 
 def _resolve_document(pythoncom, pywintypes, win32com, app, path: str):
@@ -330,18 +354,21 @@ def _resolve_document(pythoncom, pywintypes, win32com, app, path: str):
     target_lower = target.lower()
     open_names = []
     primary_error = None
+    hidden: list = []
     try:
         for doc in app.Documents:
             full = doc.FullName
             open_names.append(full)
             if full.lower() == target_lower:
-                return app, doc
+                if _rot.user_can_see(app, doc):
+                    return app, doc
+                hidden.append(full)  # a hidden Word's copy is never edited
     except (pywintypes.com_error, AttributeError) as exc:
         # The GetActiveObject instance may be busy or mid-shutdown while a
         # DIFFERENT instance holds the target — fall through to the ROT
         # scan before giving up on it.
         #
-        # AttributeError belongs here: these are late-bound
+        # AttributeError belongs here (matrix H3): these are late-bound
         # proxies, so a wedged instance refusing doc.FullName arrives as
         # ``AttributeError: <unknown>.FullName``, not as com_error. Catching
         # only com_error meant one Word stuck behind a modal dialog made
@@ -351,9 +378,11 @@ def _resolve_document(pythoncom, pywintypes, win32com, app, path: str):
         # property reads, so an AttributeError here is always Word refusing,
         # never a bug in our own attribute access.
         primary_error = _classify(exc) or exc
-    other_app, other_doc = _find_doc_via_rot(pythoncom, win32com, target_lower)
+    other_app, other_doc = _find_doc_via_rot(pythoncom, win32com, target_lower, hidden)
     if other_doc is not None:
         return other_app, other_doc
+    if hidden:
+        raise _hidden_word_refusal(path)
     if primary_error is not None:
         # the target was nowhere else and the primary instance is unusable
         if isinstance(primary_error, WordMcpError):
@@ -385,7 +414,7 @@ def probe_ready(pywintypes, app, doc, retries: int = 3, delay: float = 0.25):
     """Cheap round-trip into Word's STA; refuse BEFORE any mutation.
 
     AttributeError is caught alongside com_error for the same reason as in
-    _resolve_document: a late-bound proxy whose property call
+    _resolve_document (matrix H3): a late-bound proxy whose property call
     Word refused raises AttributeError with the HRESULT discarded, and a
     probe whose whole job is to detect a blocked instance must not let the
     clearest evidence of one escape untyped."""
@@ -408,7 +437,7 @@ def probe_with_timeout(timeout: float = 5.0, *, check_dialogs: bool = True) -> s
     """'ready' | 'busy' | 'blocked' | 'not_running' — fresh attach on a helper
     thread, so a Word stuck in a long synchronous op cannot hang the server.
 
-    A bare COM round trip is not enough
+    a bare COM round trip is not enough
     evidence for "ready". During a real dialog storm this probe answered
     ``ready`` while every document resolution was failing, because simple
     property reads still succeed with a modal pending. The window layer
@@ -486,14 +515,38 @@ def _screen_repair_async():
     threading.Thread(target=_worker, daemon=True).start()
 
 
+def _opened_from(doc, path: str) -> str | None:
+    """The saved file an open document came from: Word's own FullName for
+    it, when that names the file the call named (_resolve_document matched
+    the two, case aside), or None when Word does not say or names another
+    file. The proof that an edit on a saved document reaches the file's
+    paragraph reads this file (live_ops._saved_file_guard)."""
+    try:
+        full = str(doc.FullName)
+        target = str(Path(path).resolve())
+    except Exception:
+        return None
+    if os.path.normcase(os.path.abspath(full)) == os.path.normcase(target):
+        return full
+    with contextlib.suppress(OSError, ValueError):
+        if os.path.samefile(full, target):
+            return full
+    return None
+
+
 class LiveSession:
     """What a tool body receives: the attached objects plus result plumbing."""
 
-    def __init__(self, app, doc, guard: StateGuard, undo_grouped: bool):
+    def __init__(self, app, doc, guard: StateGuard, undo_grouped: bool,
+                 path: str | None = None):
         self.app = app
         self.doc = doc
         self.guard = guard
         self.undo_grouped = undo_grouped
+        # the saved file the document was opened from (_opened_from), or None:
+        # an edit on a saved document is proven against it, and refused when
+        # there is none (live_ops._saved_file_guard)
+        self.path = path
         self.had_unsaved_user_changes = None
         self.screen_toggled = False
         self.state_restore_failed: list = []
@@ -567,7 +620,7 @@ def _check_protection(doc, path: str, session: "LiveSession"):
         f"{Path(path).name} has editing restrictions (mode: {mode}); Word "
         "ignores or rejects programmatic edits under this protection. "
         "Remove the protection in Word (Review > Restrict Editing) or use "
-        "remove_document_protection on the closed file."
+        "word_document set_document_protection protection='none' on the closed file."
     )
 
 
@@ -631,13 +684,15 @@ def live_session(path: str, tool_name: str, *, mutating: bool = True):
     The WHOLE session runs under TWO locks:
 
     - the process-wide COM serialization lock (com/serial.py): exactly one
-      tool call in this process reaches Word at a time (unserialized Range writes interleave per character);
+      tool call in this process reaches Word at a time
+      (unserialized Range writes interleave per character);
     - the cross-PROCESS live lock (com/xproc.py): exactly one live session
       on this machine, in any kitchensink4word process, is inside its
       resolve-then-write sequence at a time.
 
-    The second lock exists because concurrency testing showed what the
-    in-process lock leaves open: two server processes against one Word instance
+    The second lock exists because of a concurrency measurement. The
+    in-process lock was honest about its scope, and the measurement found what
+    that scope left open: two server processes against one Word instance
     overlapped in 49 of 50 operation pairs, a find-then-assign replace
     double-applied and reported success to both callers, and DisplayAlerts
     leaked to wdAlertsNone whenever two processes overlapped.
@@ -647,7 +702,7 @@ def live_session(path: str, tool_name: str, *, mutating: bool = True):
     so Word cannot raise a modal dialog mid-operation; live_repair restores
     alerts if a client crashes.
 
-    NO LATE ENTRY. Both locks are taken without
+    NO LATE ENTRY (M1, 2.2.1 release review). Both locks are taken without
     waiting: when either is already held elsewhere, CallNotStarted
     (APP_BUSY) is raised before anything below runs and nothing is left
     queued. A session that queued instead could outlive its client, whose
@@ -667,26 +722,46 @@ def live_session(path: str, tool_name: str, *, mutating: bool = True):
             )
             probe_ready(pywintypes, app, doc)
             alerts_recovered = _suppress_alerts_owned(guard, app)
-            with undo_group(app, tool_name, doc=doc) as grouped:
-                session = LiveSession(app, doc, guard, grouped)
-                session.alerts_recovered = alerts_recovered
+            # a READ leaves the document's Saved flag as it found it.
+            # Reading can still dirty it (the custom undo record, statistics
+            # recomputation), and a clean document marked unsaved makes Word
+            # prompt on close for an edit nobody made. Only a clean flag is
+            # restored; a document the user already had unsaved stays so.
+            was_saved = None
+            if not mutating:
                 with contextlib.suppress(Exception):
-                    session.had_unsaved_user_changes = not doc.Saved
-                probe_read_only(session, doc)
-                if mutating:
-                    _check_protection(doc, path, session)
-                try:
-                    yield session
-                except pywintypes.com_error as exc:
-                    typed = _classify(exc)
-                    if typed:
-                        raise typed from exc
-                    raise
-                finally:
-                    restore_failed = guard.restore()
-                    session.state_restore_failed = restore_failed
-                    if restore_failed and session.screen_toggled:
-                        _screen_repair_async()
+                    was_saved = bool(doc.Saved)
+            try:
+                with undo_group(app, tool_name, doc=doc) as grouped:
+                    session = LiveSession(app, doc, guard, grouped,
+                                          path=_opened_from(doc, path))
+                    session.alerts_recovered = alerts_recovered
+                    with contextlib.suppress(Exception):
+                        session.had_unsaved_user_changes = not doc.Saved
+                    probe_read_only(session, doc)
+                    if mutating:
+                        _check_protection(doc, path, session)
+                        # a live edit never STARTS after its call has
+                        # answered TIMEOUT; one that started is recorded, so
+                        # a later TIMEOUT says the open document may change.
+                        _deadline.start_live_edit()
+                    try:
+                        yield session
+                    except pywintypes.com_error as exc:
+                        typed = _classify(exc)
+                        if typed:
+                            raise typed from exc
+                        raise
+                    finally:
+                        restore_failed = guard.restore()
+                        session.state_restore_failed = restore_failed
+                        if restore_failed and session.screen_toggled:
+                            _screen_repair_async()
+            finally:
+                if was_saved:
+                    with contextlib.suppress(Exception):
+                        if not doc.Saved:
+                            doc.Saved = True
         finally:
             # release proxies promptly; the thread's apartment deliberately
             # stays initialized (see _ensure_com)
@@ -738,9 +813,11 @@ def live_repair() -> dict:
     # cross-process as well: repairing application state (alerts,
     # ScreenUpdating, orphaned undo records) while another server process is
     # mid-session would fight that session's own guard.
-    with _serial.com_operation("live_repair"), _xproc.cross_process_lock(
-        "live_repair"
-    ):
+    # like every other live call, a repair never waits for
+    # Word: it refuses at once (APP_BUSY) while another operation holds it,
+    # instead of queueing for up to two minutes.
+    with _serial.com_operation("live_repair", refuse_if_busy=True), \
+            _xproc.cross_process_lock("live_repair", refuse_if_held=True):
         return _live_repair_locked(pythoncom, win32com)
 
 
@@ -845,7 +922,7 @@ def _interactive_status_locked() -> dict:
     out = {"interactive_state": state, "open_documents": []}
     pending = pending_dialog_titles()
     if pending:
-        # Name what is blocking, so "blocked" is actionable instead of
+        # name what is blocking, so "blocked" is actionable instead of
         # a bare label. Detection runs on the window layer, which is the
         # only layer that can see a modal while COM cannot.
         out["pending_dialogs"] = pending

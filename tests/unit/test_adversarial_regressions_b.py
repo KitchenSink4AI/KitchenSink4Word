@@ -1,4 +1,4 @@
-"""Regressions for a batch of adversarial findings."""
+"""Regressions for the v1.5 adversarial findings."""
 
 import pytest
 
@@ -15,7 +15,7 @@ def _box_doc(tmp_path):
     return doc_with_box(tmp_path)
 
 
-def test_replace_matches_preview_on_box_docs(tmp_path):
+def test_f1_replace_matches_preview_on_box_docs(tmp_path):
     path = _box_doc(tmp_path)
     # box text contains "Box body text"; host contains "Host paragraph."
     prev = srv.search_and_replace(
@@ -34,7 +34,7 @@ def test_replace_matches_preview_on_box_docs(tmp_path):
     assert xml.count("Box body text") == 2  # both copies untouched
 
 
-def test_protected_entry_citations_not_numbered(tmp_path):
+def test_f2_protected_entry_citations_not_numbered(tmp_path):
     path = tmp_path / "f2.docx"
     srv.create_document(str(path))
     srv.insert_paragraphs(
@@ -49,7 +49,7 @@ def test_protected_entry_citations_not_numbered(tmp_path):
     srv.apply_style(str(path), style="Heading 1", range={"start": 1, "end": 1}, backup=False)
     # protect the Harper entry with a hyperlink
     srv.insert_hyperlink(
-        str(path), anchor_text="Applied Planning Review",
+        str(path), at_text="Applied Planning Review",
         url="https://example.org/io", backup=False,
     )
     r = srv.convert_citation_style(str(path), "ieee", backup=False)
@@ -62,7 +62,7 @@ def test_protected_entry_citations_not_numbered(tmp_path):
     assert any("left verbatim" in str(f) for f in r["citations_flagged"])
 
 
-def test_swapped_blocks_reported_as_moves(tmp_path):
+def test_f3_swapped_blocks_reported_as_moves(tmp_path):
     a = tmp_path / "a.docx"
     b = tmp_path / "b.docx"
     block1 = [f"First block sentence number {i} with content." for i in range(4)]
@@ -82,12 +82,12 @@ def test_swapped_blocks_reported_as_moves(tmp_path):
     assert len(mods) == 0, mods
 
 
-def test_hangul_and_nd_citations_recognized(tmp_path):
+def test_f4_hangul_and_nd_citations_recognized(tmp_path):
     path = tmp_path / "f4.docx"
     srv.create_document(str(path))
     srv.insert_paragraphs(
         str(path),
-        [{"text": "북한 연구에서 김철수 (2026) argues; see also (박영희, n.d.)."},
+        [{"text": "도시 연구에서 김철수 (2026) argues; see also (박영희, n.d.)."},
          {"text": "References"},
          {"text": "김철수. (2026). 논문 제목. 학술지, 1(1), 1-10."},
          {"text": "박영희. (n.d.). 다른 논문. 학술지."}], backup=False,
@@ -101,7 +101,7 @@ def test_hangul_and_nd_citations_recognized(tmp_path):
         else len(parsed["citations"]) >= 2
 
 
-def test_page_range_dash_preserved():
+def test_f5_page_range_dash_preserved():
     from word_mcp.ops.styleconvert_data import norm_pages
 
     assert norm_pages("50-52") == "50-52"
@@ -109,7 +109,7 @@ def test_page_range_dash_preserved():
     assert norm_pages(None) is None
 
 
-def test_file_macros_refused(tmp_path):
+def test_f6_file_macros_refused(tmp_path):
     path = tmp_path / "f6.docx"
     srv.create_document(str(path))
     srv.insert_paragraphs(str(path), [{"text": "x"}], backup=False)
@@ -121,7 +121,7 @@ def test_file_macros_refused(tmp_path):
                          backup=False)
 
 
-def test_extract_images_dir_is_file_refused(tmp_path):
+def test_f7_extract_images_dir_is_file_refused(tmp_path):
     path = tmp_path / "f7.docx"
     srv.create_document(str(path))
     blocker = tmp_path / "blocker"
@@ -132,7 +132,7 @@ def test_extract_images_dir_is_file_refused(tmp_path):
 
 def test_accented_latin_authors_recognized(tmp_path):
     """Müller/García-class names were invisible to the Latin-only citation
-    patterns (a previously fixed finding)."""
+    patterns (post-v1.5.0 finding, fixed in 1.5.1)."""
     path = tmp_path / "accents.docx"
     srv.create_document(str(path))
     srv.insert_paragraphs(

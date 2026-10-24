@@ -22,6 +22,14 @@ from ..core.package import DocxPackage, qn
 _STORY_PARTS = ("word/document.xml", "word/footnotes.xml", "word/endnotes.xml")
 
 
+def story_parts(pkg: DocxPackage) -> list[str]:
+    """The body, every header and footer, and the notes (the
+    reference-field readers used to skip headers and footers)."""
+    from .stories import story_parts as _sp
+
+    return ["word/document.xml", *_sp(pkg)]
+
+
 def scan_complex_fields(root: etree._Element) -> tuple[list[dict], list[dict]]:
     """Walk a story part in document order and pair up complex fields.
 
@@ -95,6 +103,23 @@ def _classify_manager(instr: str) -> tuple[str, str] | None:
     return None
 
 
+def classify_instr(instr: str) -> tuple[str, str] | None:
+    """(system, kind) for any citation field instruction: the reference
+    managers' ADDIN fields plus Word's own CITATION and BIBLIOGRAPHY. The
+    ONE classifier detect_citation_system, list_elements reference_fields
+    and validate reference_fields share (validate counted 0 Word
+    citations where detect counted 2)."""
+    managed = _classify_manager(instr)
+    if managed is not None:
+        return managed
+    s = " ".join(instr.split())
+    if s.startswith("CITATION"):
+        return ("word_native", "citation")
+    if s.startswith("BIBLIOGRAPHY"):
+        return ("word_native", "bibliography")
+    return None
+
+
 def _body_paragraph_index_map(
     pkg: DocxPackage,
 ) -> tuple[dict[int, int], list]:
@@ -132,8 +157,9 @@ def _locate(
 
 
 def list_reference_fields(pkg: DocxPackage) -> dict:
-    """Inventory every Zotero/EndNote/Mendeley field in the document body,
-    footnotes, and endnotes. Per field: manager, kind (citation or
+    """Inventory every citation field (Zotero, EndNote, Mendeley and Word's
+    own CITATION/BIBLIOGRAPHY, complex or simple) in the body, headers,
+    footers, footnotes and endnotes. Per field: manager, kind (citation or
     bibliography), location, the cached rendered text, and whether its field
     markers are intact. Broken pairs — a begin without an end, or stray
     separate/end markers — are reported separately and loudly, because they
@@ -145,18 +171,27 @@ def list_reference_fields(pkg: DocxPackage) -> dict:
     unclosed_any = 0
     parts_scanned: list[str] = []
 
-    for part in _STORY_PARTS:
+    for part in story_parts(pkg):
         if not pkg.has_part(part):
             continue
         parts_scanned.append(part)
         fields, orphans = scan_complex_fields(pkg.root(part))
+        for fs in pkg.root(part).iter(qn("w:fldSimple")):
+            simple = classify_instr(fs.get(qn("w:instr"), ""))
+            if simple is not None:
+                out_fields.append({
+                    "manager": simple[0], "kind": simple[1],
+                    **_locate(fs, part, index_map),
+                    "cached_text": "".join(t.text or "" for t in fs.iter(qn("w:t"))),
+                    "intact": True, "has_cached_result": True,
+                })
         for o in orphans:
             loc = _locate(o["el"], part, index_map)
             orphan_chars.append({"marker": o["type"], **loc})
         for rec in fields:
             if not rec["closed"]:
                 unclosed_any += 1
-            managed = _classify_manager(rec["instr"])
+            managed = classify_instr(rec["instr"])
             if managed is None:
                 continue
             manager, kind = managed

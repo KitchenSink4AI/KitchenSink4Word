@@ -109,7 +109,7 @@ def test_installed_word_is_not_reported_as_not_registered(reporters_machine):
     word = server._word_environment()
     assert word["pywin32"] == "installed"
     assert word["application"] != "not registered", (
-        "Word is registered on this machine and the report "
+        "issue #24: Word is registered on this machine and the report "
         "said it was not"
     )
     assert word["application"] == "installed"

@@ -1,5 +1,5 @@
-"""ZOTERO TIER-2 + STYLE-AWARE FIND bundle tests (add_heading is
-insert_paragraphs with heading_level).
+"""Zotero and style-aware find tests (add_heading is folded into
+insert_paragraphs heading_level per the 2.4 map; everything else is as before).
 
 The Zotero tests run against a SYNTHETIC zotero.sqlite built here with the
 real Zotero 7 schema (verified against a live database, userdata v125) and

@@ -98,10 +98,10 @@ def test_iter_entries_lowercases_and_skips_unreadable_monikers():
     r = _Rot([
         _Moniker(r"C:\Docs\Chapter4.DOCX"),
         _Moniker("broken", readable=False),
-        _Moniker(r"C:\Docs\Ch5.docx"),
+        _Moniker(r"C:\Docs\Notes5.docx"),
     ])
     got = [name for _rot, _mk, name in rot.iter_entries(_Pythoncom(r))]
-    assert got == [r"c:\docs\chapter4.docx", r"c:\docs\ch5.docx"]
+    assert got == [r"c:\docs\chapter4.docx", r"c:\docs\notes5.docx"]
 
 
 def test_iter_entries_is_lazy():
@@ -122,7 +122,7 @@ def test_iter_entries_is_lazy():
 
 def test_startup_template_is_never_bound():
     startup = (
-        r"c:\users\a\appdata\roaming\microsoft\word\startup\zotero.dotm"
+        r"c:\users\someone\appdata\roaming\microsoft\word\startup\zotero.dotm"
     )
     r = _Rot([_Moniker(startup)], crash_on=(startup,))
     pyc = _Pythoncom(r)
@@ -135,7 +135,7 @@ def test_is_bindable_matches_the_startup_folder_not_the_words():
     """iter_entries lowercases, so is_bindable works on a lowered name.
     It must catch the folder and leave an innocent filename alone."""
     assert not rot.is_bindable(
-        r"c:\users\a\appdata\roaming\microsoft\word\startup\zotero.dotm"
+        r"c:\users\someone\appdata\roaming\microsoft\word\startup\zotero.dotm"
     )
     assert not rot.is_bindable(
         r"d:\office\microsoft\word\startup\grammarly.dotm"
@@ -152,10 +152,10 @@ def test_bind_document_returns_none_when_binding_fails():
 
 
 def test_bind_document_returns_the_document():
-    doc = _Doc(r"C:\Docs\Ch4.docx")
+    doc = _Doc(r"C:\Docs\Report4.docx")
     r = _Rot(
-        [_Moniker(r"C:\Docs\Ch4.docx")],
-        bindable={r"C:\Docs\Ch4.docx": doc},
+        [_Moniker(r"C:\Docs\Report4.docx")],
+        bindable={r"C:\Docs\Report4.docx": doc},
     )
     pyc = _Pythoncom(r)
     entry = next(rot.iter_entries(pyc))

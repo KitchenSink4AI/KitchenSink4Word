@@ -134,7 +134,7 @@ def _cap_token(tok: str) -> str:
 
 
 def title_case(s: str) -> str:
-    """Chicago-ish headline case. Tokens with internal capitals (NASA,
+    """Chicago-ish headline case. Tokens with internal capitals (DPRK,
     McNamara) are preserved as-is."""
     words = s.split(" ")
     out = []

@@ -1,4 +1,5 @@
-"""Regression tests for document consolidation fixes.
+"""Regression tests for a batch of field-test fixes made while consolidating a
+long manuscript.
 
 Covers merging long documents: formatting carried across insert_document,
 style definition updates, header and footer field refresh, schema-ordered
@@ -115,7 +116,7 @@ def test_insert_document_bakes_shared_style_name_differences(tmp_path):
     habit), target's Normal says something else. By-name reconciliation
     hands the target's Normal to the carried paragraphs, so the source
     values must be baked explicit or the insertion silently reformats."""
-    source = _build(tmp_path / "report_plain.docx", ("Ch5 body one.", "Ch5 body two."))
+    source = _build(tmp_path / "report_plain.docx", ("Plain body one.", "Plain body two."))
     _stamp_normal_style(source, size_pt=12, line=480, after=0)
     target = _build(tmp_path / "diss.docx", ("T1",))
     _stamp_normal_style(target, size_pt=10, line=240, after=240)
@@ -639,7 +640,7 @@ def test_organizational_authors_are_matched_not_reported_missing(tmp_path):
             "See also the U.S. Department of Labor (2026, March) report, and "
             "the National Assembly of the Republic of Norway (1977a).",
             "Barlow's (1977) account of team confidence is the origin.",
-            "The dictionary entry is unambiguous (조선말 대사전, 1992).",
+            "The dictionary entry is unambiguous (가온말 대사전, 1992).",
         ],
         [
             "National Archives. (2003). Cable traffic of the period.",
@@ -647,7 +648,7 @@ def test_organizational_authors_are_matched_not_reported_missing(tmp_path):
             "National Assembly of the Republic of Norway. (1977a, June). "
             "Plenary record.",
             "Barlow, A. (1977). Team confidence. Management Review.",
-            "조선말 대사전. (1992). 평양: 사회과학출판사.",
+            "가온말 대사전. (1992). 가상시: 예시출판사.",
         ],
     )
     r = citecheck.check_citation_parity(DocxPackage(path))
@@ -1009,10 +1010,10 @@ def test_workflows_cover_multi_file_assembly():
         "merge-reference-lists",
     } <= tasks
     out = wf.get_workflows("merge-chapters")
-    tools = [s["tool"] for s in out["steps"]]
-    assert tools[0] == "copy_document"
-    assert "insert_document" in tools
-    assert "com_refresh_fields" in tools
+    ops = [s["op"] for s in out["steps"]]  # family surface: tool + op
+    assert ops[0] == "copy_document"
+    assert "insert_document" in ops
+    assert "com_refresh_fields" in ops
     for step in out["steps"]:
         assert step["why"]
     assert any("back to front" in n for n in out["notes"])
@@ -1147,7 +1148,6 @@ def test_outline_heuristic_finds_a_centered_unbolded_title(tmp_path):
 
 
 # ==================================================================
-
 # define_style wrote w:hanging="0" next to a firstLine indent, and
 # an explicit zero still suppresses firstLine (ECMA-376 17.3.1.12), so
 # the style rendered no indent at all.
@@ -1218,22 +1218,40 @@ def test_define_style_indent_is_what_word_reports(tmp_path):
     tx.apply_style(pkg, [0], "FLI")
     pkg.save(do_backup=False)
 
-    import pythoncom
-    import win32com.client
+    # Word reads the file in a process of its own: the check needs nothing
+    # from this one, and a COM proxy left behind by an earlier test in the
+    # same process once crashed the whole run here (0xC0000005 inside
+    # win32com on Python 3.12, only after other Word tests had run).
+    import subprocess
+    import sys
+    import textwrap
 
-    pythoncom.CoInitialize()
-    app = win32com.client.DispatchEx("Word.Application")
-    app.Visible = False
-    app.DisplayAlerts = 0
-    try:
-        doc = app.Documents.Open(str(path.resolve()), False, True, False)
+    probe = textwrap.dedent(
+        """
+        import sys, pythoncom, win32com.client
+        pythoncom.CoInitialize()
+        app = win32com.client.DispatchEx("Word.Application")
+        app.Visible = False
+        app.DisplayAlerts = 0
         try:
-            first_line = float(doc.Paragraphs(1).FirstLineIndent)
+            doc = app.Documents.Open(sys.argv[1], False, True, False)
+            try:
+                print("FIRST_LINE=%r" % float(doc.Paragraphs(1).FirstLineIndent), flush=True)
+            finally:
+                doc.Close(0)
         finally:
-            doc.Close(0)
-    finally:
-        app.Quit()
-        pythoncom.CoUninitialize()
+            app.Quit()
+            pythoncom.CoUninitialize()
+        """
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe, str(path.resolve())],
+        capture_output=True, text=True, timeout=180, stdin=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    line = next((ln for ln in proc.stdout.splitlines() if ln.startswith("FIRST_LINE=")), None)
+    assert line, f"Word's reading failed: exit {proc.returncode}: {proc.stderr[-1500:]}"
+    first_line = float(line.split("=", 1)[1])
     assert abs(first_line - 36.0) < 0.5, (
         f"Word reports FirstLineIndent={first_line}, expected 36"
     )
@@ -1279,7 +1297,7 @@ def test_define_style_create_defaults_to_normal_and_empty_clears(tmp_path):
 
 def test_define_style_does_not_add_qformat_to_an_existing_style(tmp_path):
     """Adding qFormat to a deliberately non-quick style promotes it into
-    Word's gallery."""
+    Word's gallery (review m1)."""
     from word_mcp.ops import structure as sx
 
     path = _build(tmp_path / "d.docx", ("Body.",))
@@ -1367,7 +1385,7 @@ def test_define_style_no_op_does_not_claim_replaced(tmp_path):
 
 
 # ==================================================================
-# moving a section break, and moving inside a document under
+# M5 + N1: moving a section break, and moving inside a document under
 # track changes
 # ==================================================================
 
@@ -1462,7 +1480,7 @@ def _turn_on_track_changes(path):
 
 def test_move_warns_when_track_changes_is_on(tmp_path):
     """The file-mode surface applies directly; a document under review
-    must not be told nothing."""
+    must not be told nothing (review N1)."""
     path = _build(tmp_path / "tc.docx", ("A", "B", "C"))
     _turn_on_track_changes(path)
     anchors = _anchors(path)
@@ -1496,13 +1514,13 @@ def test_no_track_changes_warning_on_an_ordinary_document(tmp_path):
 
 
 # ==================================================================
-# two reporting false notes found in review
+# m6 + m7: two reporting false notes found in review
 # ==================================================================
 
 
 def test_outline_heuristic_rejects_a_bold_colon_lead_in(tmp_path):
     """'Dr. Smith said the following:' in bold is a lead-in, not a
-    heading."""
+    heading (review m7)."""
     from word_mcp.ops import read as rdm
     from word_mcp.ops import text as tx
 
@@ -1519,7 +1537,8 @@ def test_outline_heuristic_rejects_a_bold_colon_lead_in(tmp_path):
 
 def test_citation_author_phrase_stops_at_a_paragraph_boundary(tmp_path):
     """The author phrase swallowed the preceding paragraph, so the
-    unparsed citation was reported as 'Introduction\nBarlow's (1977)'."""
+    unparsed citation was reported as 'Introduction\nBarlow's (1977)'
+    (review m6)."""
     from word_mcp.ops import citecheck
 
     path = _parity_doc(
@@ -1534,7 +1553,7 @@ def test_citation_author_phrase_stops_at_a_paragraph_boundary(tmp_path):
 
 
 # ==================================================================
-# insert_document collision matrix.
+# The collision matrix for insert_document formatting='source'.
 # Every case is here, including the ones that passed.
 # ==================================================================
 
@@ -1601,9 +1620,9 @@ def _val(holder, tag):
     return el.get(qn("w:val"), "1")
 
 
-def test_same_named_heading_differs_in_bold_italic_colour(tmp_path):
+def test_c01_same_named_heading_differs_in_bold_italic_colour(tmp_path):
     """The ordinary collision: two chapter files both define 'heading 1'.
-    Tracking only six attributes meant bold, italic and colour changed
+    An earlier version tracked six attributes, so bold, italic and colour changed
     with nothing baked and nothing reported."""
     source = _build(tmp_path / "src.docx", ("Chapter Five",))
     pkg = DocxPackage(source)
@@ -1631,7 +1650,7 @@ def test_same_named_heading_differs_in_bold_italic_colour(tmp_path):
     assert _val(rpr, "color") == "1F4E79", "the heading lost its colour"
 
 
-def test_character_style_collision_carries_bold(tmp_path):
+def test_c07_character_style_collision_carries_bold(tmp_path):
     source = _build(tmp_path / "src.docx", ("Emphatic text here.",))
     pkg = DocxPackage(source)
     _style(pkg, "MyEmph", "My Emphasis", stype="character",
@@ -1657,9 +1676,9 @@ def test_character_style_collision_carries_bold(tmp_path):
     assert _val(rpr, "sz") == "28"
 
 
-def test_empty_paragraph_keeps_its_mark_size(tmp_path):
+def test_c03_empty_paragraph_keeps_its_mark_size(tmp_path):
     """An empty paragraph is rendered entirely by its mark, so a spacer
-    took the target's line height."""
+    took the target's line height (review M4)."""
     source = _build(tmp_path / "src.docx", ("Body.", ""))
     _stamp_normal_style(source, size_pt=24)
     target = _build(tmp_path / "tgt.docx", ("T1",))
@@ -1707,7 +1726,7 @@ def _numbered_source(path, *, num_id="3", left="1080", hanging="360"):
     pkg.save(do_backup=False)
 
 
-def test_numbered_paragraphs_keep_their_list_indent(tmp_path):
+def test_c15_numbered_paragraphs_keep_their_list_indent(tmp_path):
     """B2 (regression): the baker wrote the style chain's ind onto list
     paragraphs, overriding the numbering level and hanging the bullet at
     -360 twips, out in the left margin."""
@@ -1810,10 +1829,10 @@ def _table_source(path, style_id="TableGrid", name="Table Grid"):
     return pkg
 
 
-def test_table_style_collision_is_imported_and_reported(tmp_path):
+def test_c14_table_style_collision_is_imported_and_reported(tmp_path):
     """A same-named table style with a different definition cannot be
     baked (its formatting is conditional by region), so it is imported
-    under a new name and the carried table is re-pointed."""
+    under a new name and the carried table is re-pointed (review M3)."""
     source = tmp_path / "src.docx"
     _table_source(source)
     pkg = DocxPackage(source)
@@ -1897,8 +1916,8 @@ def test_paragraph_styles_are_never_renamed_on_collision(tmp_path):
     ) == "Heading1"
 
 
-def test_same_id_different_name_reports_no_false_difference(tmp_path):
-    """The source style's NAME is unmatched but its ID collides, so
+def test_c04_same_id_different_name_reports_no_false_difference(tmp_path):
+    """m2: the source style's NAME is unmatched but its ID collides, so
     it is cloned under a fresh id and its definition survives. The report
     must not list properties that do not in fact differ."""
     source = _build(tmp_path / "src.docx", ("Styled line.",))
@@ -1926,8 +1945,8 @@ def test_same_id_different_name_reports_no_false_difference(tmp_path):
     ).get(qn("w:val")) == "30"
 
 
-def test_theme_fonts_are_reported_not_guessed(tmp_path):
-    """The source uses a theme font and the target an explicit one.
+def test_c06_theme_fonts_are_reported_not_guessed(tmp_path):
+    """m3: the source uses a theme font and the target an explicit one.
     Nothing can be written explicitly, so it goes in not_baked WITH a
     reason, and the note must not claim the source look was kept."""
     source = _build(tmp_path / "src.docx", ("Themed body.",))
@@ -2024,7 +2043,7 @@ def test_paragraph_mark_carries_east_asian_font(tmp_path):
 
 
 def test_every_tracked_property_family_survives_a_collision(tmp_path):
-    """One pass over the property families the first tracker missed: each
+    """One pass over the property families the first version did not track: each
     must either be carried explicitly or be named in not_baked."""
     src_rpr = (
         '<w:u w:val="single"/><w:highlight w:val="yellow"/><w:caps/>'
@@ -2074,7 +2093,7 @@ def test_every_tracked_property_family_survives_a_collision(tmp_path):
 
 
 # ==================================================================
-# theme COLOURS across differing themes. Two files can
+# Theme COLOURS across differing themes. Two files can
 # carry byte-identical <w:color w:val=".." w:themeColor="accent1"/> and
 # render different colours, because theme1.xml differs and the theme
 # part never travels.
@@ -2124,9 +2143,9 @@ def _themed_pair(tmp_path, *, src_accent, tgt_accent, style_rpr,
     return source, target
 
 
-def test_theme_color_from_a_shared_style_is_resolved(tmp_path):
-    """The verifier's case: identical Normal rPr in both files, source
-    accent1 red, target accent1 green. An earlier version reported nothing at all."""
+def test_m6_theme_color_from_a_shared_style_is_resolved(tmp_path):
+    """Identical Normal rPr in both files, source
+    accent1 red, target accent1 green. It once reported nothing at all."""
     source, target = _themed_pair(
         tmp_path, src_accent="C00000", tgt_accent="00B050",
         style_rpr='<w:color w:val="C00000" w:themeColor="accent1"/>',
@@ -2141,7 +2160,7 @@ def test_theme_color_from_a_shared_style_is_resolved(tmp_path):
     )
 
 
-def test_direct_theme_color_is_resolved(tmp_path):
+def test_m6_direct_theme_color_is_resolved(tmp_path):
     """Direct formatting takes the same route: the reference is frozen."""
     source = _build(tmp_path / "src.docx", ("Themed body.",))
     pkg = DocxPackage(source)
@@ -2166,7 +2185,7 @@ def test_direct_theme_color_is_resolved(tmp_path):
     assert qn("w:themeColor") not in color.attrib
 
 
-def test_tinted_theme_color_resolves_through_the_tint(tmp_path):
+def test_m6_tinted_theme_color_resolves_through_the_tint(tmp_path):
     """themeTint mixes the slot toward white; the baked value must be the
     tinted colour, not the raw slot."""
     source, target = _themed_pair(
@@ -2181,7 +2200,7 @@ def test_tinted_theme_color_resolves_through_the_tint(tmp_path):
     assert qn("w:themeTint") not in color.attrib
 
 
-def test_themed_shading_and_underline_colour_are_resolved(tmp_path):
+def test_m6_themed_shading_and_underline_colour_are_resolved(tmp_path):
     """Every colour-bearing aspect, not just w:color: shading fill and
     underline colour carry their own theme attributes."""
     source = _build(tmp_path / "src.docx", ("Shaded body.",))
@@ -2215,7 +2234,7 @@ def test_themed_shading_and_underline_colour_are_resolved(tmp_path):
     assert qn("w:themeFill") not in shd.attrib
 
 
-def test_hyperlink_style_colour_travels_with_the_import(tmp_path):
+def test_m6_hyperlink_style_colour_travels_with_the_import(tmp_path):
     """A cloned style definition carries theme references too; they must
     be frozen or the imported style takes the target's hyperlink colour."""
     source = _build(tmp_path / "src.docx", ("Link text.",))
@@ -2242,7 +2261,7 @@ def test_hyperlink_style_colour_travels_with_the_import(tmp_path):
     assert qn("w:themeColor") not in color.attrib
 
 
-def test_identical_themes_bake_nothing(tmp_path):
+def test_m6_identical_themes_bake_nothing(tmp_path):
     """No theme difference, no rewriting, no bloat: the reference stays a
     reference so the merged document still follows its own theme."""
     source, target = _themed_pair(
@@ -2305,7 +2324,7 @@ def _table_style_names(path):
     )
 
 
-def test_repeated_inserts_import_one_copy(tmp_path):
+def test_m8_repeated_inserts_import_one_copy(tmp_path):
     source, target = _styled_table_pair(tmp_path, 16, 44)
     outs = [srv.insert_document(str(target), str(source)) for _ in range(3)]
     names = _table_style_names(target)
@@ -2323,7 +2342,7 @@ def test_repeated_inserts_import_one_copy(tmp_path):
     assert len(refs) == 2, refs  # the target's own, plus one imported
 
 
-def test_a_genuinely_different_source_still_imports_its_own(tmp_path):
+def test_m8_a_genuinely_different_source_still_imports_its_own(tmp_path):
     """Reuse must key on the definition, not just the name."""
     source, target = _styled_table_pair(tmp_path, 16, 44)
     srv.insert_document(str(target), str(source))
@@ -2337,9 +2356,9 @@ def test_a_genuinely_different_source_still_imports_its_own(tmp_path):
     assert names.count("Table Grid (imported 2)") == 1, names
 
 
-def test_outline_level_reason_states_the_toc_consequence(tmp_path):
+def test_m9_outline_level_reason_states_the_toc_consequence(tmp_path):
     """"structure, not appearance" does not tell a user their chapter
-    heading may move a level in the table of contents."""
+    heading may move a level in the table of contents (review m9)."""
     source = _build(tmp_path / "src.docx", ("A line.",))
     pkg = DocxPackage(source)
     _style(pkg, "Shared", "Shared Style")
@@ -2358,7 +2377,8 @@ def test_outline_level_reason_states_the_toc_consequence(tmp_path):
 
 
 # ==================================================================
-# Further properties that a completeness probe found still silent: run border, text frame, fitText, eastAsianLayout, cnfStyle.
+# The properties an earlier completeness probe found still
+# silent: run border, text frame, fitText, eastAsianLayout, cnfStyle.
 # ==================================================================
 
 
@@ -2463,7 +2483,6 @@ def test_cnf_style_is_reported_but_never_baked(tmp_path):
 # whose theme accents carry the base colours, one flat-shaded paragraph
 # per variant, exported to PDF through a hidden Word instance, rasterised
 # at 110 dpi and sampled for the dominant fill pixel.
-# The expected values come from rendering the fixtures and sampling the pixels.
 # The tolerance is 2 units per channel: the rasteriser shows the same
 # ~1-unit offset on the UNTINTED rows, so it is measurement noise, not
 # formula error.
@@ -2548,7 +2567,7 @@ def _hex_to_rgb(h):
         for b, t, s, _ in _WORD_TINT_SHADE_MEASUREMENTS
     ],
 )
-def test_tint_and_shade_match_what_word_renders(base, tint, shade,
+def test_m7_tint_and_shade_match_what_word_renders(base, tint, shade,
                                                    word_rgb):
     """Pure Python, no Word needed: the arithmetic is pinned to the
     measured renders so CI on Linux catches a regression."""
@@ -2562,8 +2581,8 @@ def test_tint_and_shade_match_what_word_renders(base, tint, shade,
     )
 
 
-def test_an_rgb_blend_would_fail_these_fixtures():
-    """The tint arithmetic, kept here so the fixtures are known to
+def test_m7_an_rgb_blend_would_fail_these_fixtures():
+    """The earlier arithmetic, kept here so the fixtures are known to
     discriminate: a per-channel blend toward white is off by up to 51."""
     from word_mcp.ops.assembly import _apply_tint_shade
 
@@ -2581,7 +2600,7 @@ def test_an_rgb_blend_would_fail_these_fixtures():
     assert _apply_tint_shade("C00000", "99", None) == "FF4040"
 
 
-def test_tint_wins_when_both_tint_and_shade_are_present():
+def test_m7_tint_wins_when_both_tint_and_shade_are_present():
     """12 of 12 measured fixtures with both attributes render as the TINT
     alone, so tint takes precedence and the shade is ignored."""
     from word_mcp.ops.assembly import _apply_tint_shade
@@ -2593,7 +2612,7 @@ def test_tint_wins_when_both_tint_and_shade_are_present():
             )
 
 
-def test_a_full_byte_is_an_exact_identity():
+def test_m7_a_full_byte_is_an_exact_identity():
     """tint=FF and shade=FF mean 'no change'; the HSL round trip must not
     drift the colour."""
     from word_mcp.ops.assembly import _apply_tint_shade
@@ -2603,7 +2622,7 @@ def test_a_full_byte_is_an_exact_identity():
         assert _apply_tint_shade(base, None, "FF") == base
 
 
-def test_a_tint_keeps_the_hue_and_the_saturation():
+def test_m7_a_tint_keeps_the_hue_and_the_saturation():
     """The visible half of the bug: an RGB blend desaturates as it
     lightens, so a tinted navy went grey-blue. HSL keeps the hue."""
     import colorsys
@@ -2700,7 +2719,7 @@ def _render_shaded_fill(tmp_path, base_hex, tint, shade):
      ("203864", "CC", None), ("ED7D31", None, "80"),
      ("4472C4", None, "BF"), ("4472C4", "33", "80")],
 )
-def test_the_baked_value_is_what_word_draws(tmp_path, base, tint, shade):
+def test_m7_the_baked_value_is_what_word_draws(tmp_path, base, tint, shade):
     """The proof, against Word rather than against our own formula: the
     hex the tool bakes for a themed fill is the colour Word paints for the
     same fill, within 2 units per channel."""
@@ -2743,8 +2762,8 @@ def _bottom_of(ppr):
     return ppr.find(f"{qn('w:pBdr')}/{qn('w:bottom')}")
 
 
-def test_a_themed_paragraph_border_is_frozen(tmp_path):
-    """The verifier's case: a themed bottom rule under a heading used to
+def test_m10_a_themed_paragraph_border_is_frozen(tmp_path):
+    """A themed bottom rule under a heading used to
     produce theme_colors: false and nothing at all."""
     source = _build(tmp_path / "src.docx", ("Ruled body.",))
     pkg = DocxPackage(source)
@@ -2767,8 +2786,8 @@ def test_a_themed_paragraph_border_is_frozen(tmp_path):
     assert qn("w:themeColor") not in bottom.attrib
 
 
-def test_a_themed_border_with_a_tint_freezes_through_the_tint(tmp_path):
-    """The two border fixes meet here: a tinted themed rule must bake the
+def test_m10_a_themed_border_with_a_tint_freezes_through_the_tint(tmp_path):
+    """Two fixes meet here: a tinted themed rule must bake the
     HSL-tinted colour, not the raw slot and not an RGB blend."""
     source = _build(tmp_path / "src.docx", ("Ruled body.",))
     pkg = DocxPackage(source)
@@ -2791,7 +2810,7 @@ def test_a_themed_border_with_a_tint_freezes_through_the_tint(tmp_path):
     assert qn("w:themeTint") not in bottom.attrib
 
 
-def test_table_cell_borders_and_shading_are_frozen(tmp_path):
+def test_m10_table_cell_borders_and_shading_are_frozen(tmp_path):
     """Borders inside a carried table go through the same descent."""
     source = _build(tmp_path / "src.docx", ("Lead.",))
     d = Document(str(source))
@@ -2822,7 +2841,7 @@ def test_table_cell_borders_and_shading_are_frozen(tmp_path):
     assert qn("w:themeColor") not in top.attrib
 
 
-def test_an_inherited_themed_border_is_no_longer_equal_to_itself(
+def test_m10_an_inherited_themed_border_is_no_longer_equal_to_itself(
     tmp_path,
 ):
     """Both files define the SAME style with the SAME pBdr xml, and the two
@@ -2844,7 +2863,7 @@ def test_an_inherited_themed_border_is_no_longer_equal_to_itself(
     assert qn("w:themeColor") not in bottom.attrib
 
 
-def test_identical_themes_leave_the_border_a_live_reference(tmp_path):
+def test_m10_identical_themes_leave_the_border_a_live_reference(tmp_path):
     """No slot differs, so nothing is frozen and nothing is baked: the rule
     still follows the merged document's own theme."""
     source, target = _themed_docs(tmp_path, "4472C4", "4472C4")
@@ -2910,7 +2929,7 @@ def _dark_mode_pair(tmp_path, *, style_rpr=None, direct=None):
     return source, target
 
 
-def test_the_mapping_sends_text1_to_different_slots(tmp_path):
+def test_m11_the_mapping_sends_text1_to_different_slots(tmp_path):
     """The unit of the thing: the same name, two slots, two colours."""
     from word_mcp.ops.assembly import _ThemeColors
 
@@ -2928,7 +2947,7 @@ def test_the_mapping_sends_text1_to_different_slots(tmp_path):
     ]
 
 
-def test_a_direct_mapped_reference_is_frozen(tmp_path):
+def test_m11_a_direct_mapped_reference_is_frozen(tmp_path):
     """Direct formatting: themeColor="text1" is white in the source and
     would turn black in the target, so it is frozen at white."""
     source, target = _dark_mode_pair(
@@ -2944,7 +2963,7 @@ def test_a_direct_mapped_reference_is_frozen(tmp_path):
     assert qn("w:themeColor") not in color.attrib
 
 
-def test_an_inherited_mapped_reference_is_baked(tmp_path):
+def test_m11_an_inherited_mapped_reference_is_baked(tmp_path):
     """The style path: both files define the same Normal, and the mapping
     alone makes it resolve to opposite colours."""
     source, target = _dark_mode_pair(
@@ -2961,7 +2980,7 @@ def test_an_inherited_mapped_reference_is_baked(tmp_path):
     assert color.get(qn("w:val")) == "FFFFFF"
 
 
-def test_the_report_names_the_mapping_not_only_the_slots(tmp_path):
+def test_m11_the_report_names_the_mapping_not_only_the_slots(tmp_path):
     """The block used to say 'these colour slots differ' and then list
     none, which reads as a contradiction when the schemes are identical."""
     source, target = _dark_mode_pair(
@@ -2977,7 +2996,7 @@ def test_the_report_names_the_mapping_not_only_the_slots(tmp_path):
     assert "clrSchemeMapping" in block["note"]
 
 
-def test_the_same_mapping_on_both_sides_changes_nothing(tmp_path):
+def test_m11_the_same_mapping_on_both_sides_changes_nothing(tmp_path):
     """No mapping difference, no scheme difference, nothing frozen."""
     source = _build(tmp_path / "src.docx", ("Body.",))
     target = _build(tmp_path / "tgt.docx", ("T1",))
@@ -3004,14 +3023,14 @@ def test_the_same_mapping_on_both_sides_changes_nothing(tmp_path):
 
 # ==================================================================
 # A reused table-style import must be visible in the
-# result. styles.reused_imports reports it; an earlier check looked
-# for a key called "imported_reused" and reported reuse as silent. These
+# result. styles.reused_imports reports it; a check that looked
+# for a key called "imported_reused" would report reuse as silent. These
 # tests pin the key, the style NAMES in it, and the note that says what
 # happened to the caller's tables.
 # ==================================================================
 
 
-def test_reuse_names_the_style_it_reused(tmp_path):
+def test_m13_reuse_names_the_style_it_reused(tmp_path):
     source, target = _styled_table_pair(tmp_path, 16, 44)
     first = srv.insert_document(str(target), str(source))
     second = srv.insert_document(str(target), str(source))
@@ -3029,7 +3048,7 @@ def test_reuse_names_the_style_it_reused(tmp_path):
     assert "gallery" in second["styles"]["reused_imports_note"]
 
 
-def test_the_carried_table_points_at_the_reused_style(tmp_path):
+def test_m13_the_carried_table_points_at_the_reused_style(tmp_path):
     """The claim the note makes, checked against the file: insert 2's
     table references the style insert 1 imported, not a second copy."""
     source, target = _styled_table_pair(tmp_path, 16, 44)
@@ -3045,10 +3064,10 @@ def test_the_carried_table_points_at_the_reused_style(tmp_path):
     assert _table_style_names(target).count("Table Grid (imported)") == 1
 
 
-def test_the_docstring_says_theme_colours_are_frozen(tmp_path):
+def test_m12_the_docstring_says_theme_colours_are_frozen(tmp_path):
     """An agent deciding whether to call insert_document could only learn
     that carried theme colours stop tracking the target's theme by reading
-    the result afterwards (reported by an earlier review)."""
+    the result afterwards."""
     import inspect
 
     doc = inspect.getdoc(srv.insert_document)

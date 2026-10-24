@@ -95,7 +95,7 @@ def test_insert_document_bakes_source_docdefaults(tmp_path):
     """Double-spaced-source (via docDefaults) into a target with different
     defaults: inserted paragraphs must carry the source spacing explicitly
     and the result must warn that the defaults differ."""
-    source = _build(tmp_path / "src.docx", ("Ch5 body one.", "Ch5 body two."))
+    source = _build(tmp_path / "src.docx", ("Plain body one.", "Plain body two."))
     _set_docdefaults_spacing(source, line=480, after=0)
     target = _build(tmp_path / "tgt.docx", ("T1", "T2"))
     _set_docdefaults_spacing(target, line=240, after=240)
@@ -558,11 +558,6 @@ def test_zero_width_only_regex_refused(tmp_path):
 # ==================================================================
 # Docstring wiring sanity for the batch
 # ==================================================================
-
-
-def test_task_map_in_enable_tools_description():
-    assert "Task map:" in srv.enable_tools.__doc__
-    assert "media-forms" in srv.enable_tools.__doc__
 
 
 def test_insert_document_op_before_first_direct(tmp_path):

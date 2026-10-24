@@ -55,7 +55,8 @@ def template(tmp_path):
     )
     # Deliberately split the first placeholder across runs: bolding "{{na"
     # fragments "Dear {{name}}," into three runs.
-    srv.format_text(str(path), {"bold": True}, find="{{na", backup=False)
+    # "{{na" matches twice; the fixture means the first.
+    srv.format_text(str(path), {"bold": True}, find="{{na", occurrence=1, backup=False)
     return path
 
 
@@ -81,13 +82,13 @@ def test_list_placeholders_finds_split_and_counts(template):
 def test_fill_template_runmap_safe_and_formatting_kept(template):
     pkg = DocxPackage(template)
     res = mm.fill_template(
-        pkg, {"name": "Ada", "order_id": 42, "city": "Seoul"}
+        pkg, {"name": "Ada", "order_id": 42, "city": "Port Wren"}
     )
     pkg.save(do_backup=False)
     assert res["placeholders_replaced"] == {"name": 2, "order_id": 1, "city": 1}
     text = _body_text(template)
     assert "Dear Ada," in text
-    assert "Your order 42 ships to Seoul." in text
+    assert "Your order 42 ships to Port Wren." in text
     assert "Regards, Ada" in text
     assert "{{" not in text
     para = next(
@@ -155,11 +156,11 @@ def test_mergefields_listed_and_filled(template):
     assert mf["city"]["kind"] == "simple"
     assert mf["name"]["kind"] == "complex"
 
-    res = mm.fill_template(pkg, {"name": "Ada", "order_id": "1", "city": "Seoul"})
+    res = mm.fill_template(pkg, {"name": "Ada", "order_id": "1", "city": "Port Wren"})
     pkg.save(do_backup=False)
     assert res["mergefields_replaced"] == {"city": 1, "name": 1}
     text = _body_text(template)
-    assert "Simple: Seoul" in text and "Complex: Ada" in text
+    assert "Simple: Port Wren" in text and "Complex: Ada" in text
     xml = DocxPackage(template).raw_part("word/document.xml").decode("utf-8")
     assert "MERGEFIELD" not in xml
 
@@ -167,9 +168,9 @@ def test_mergefields_listed_and_filled(template):
 # ----------------------------------------------------------------- mail merge
 
 ROWS = [
-    {"name": "Ada", "order_id": "1", "city": "Seoul"},
-    {"name": "Bob", "order_id": "2", "city": "Busan"},
-    {"name": "Cyn", "order_id": "3", "city": "Daegu"},
+    {"name": "Ada", "order_id": "1", "city": "Port Wren"},
+    {"name": "Bob", "order_id": "2", "city": "Eastmarch"},
+    {"name": "Cyn", "order_id": "3", "city": "Marrowby"},
 ]
 
 
@@ -233,12 +234,12 @@ def test_mail_merge_from_csv(template, tmp_path):
         filename_pattern="order_{order_id}.docx",
     )
     assert res["rows"] == 3
-    assert "ships to Daegu" in _body_text(out / "order_3.docx")
+    assert "ships to Marrowby" in _body_text(out / "order_3.docx")
 
 
 def test_mail_merge_sanitizes_hostile_filenames(template, tmp_path):
     out = tmp_path / "hostile"
-    rows = [{"name": 'A/d:a*"?', "order_id": "1", "city": "Seoul"}]
+    rows = [{"name": 'A/d:a*"?', "order_id": "1", "city": "Port Wren"}]
     res = mm.mail_merge(
         str(template), rows, str(out), filename_pattern="{name}.docx"
     )
@@ -311,7 +312,7 @@ def test_batch_apply_one_save_one_backup_per_file(batch_files, tmp_path):
 
     a, _, c = batch_files
     bt.batch_apply([a, c], BATCH_OPS, backup=True)
-    # Slot scheme: no .bak files; each file gets its prev/anchor slots.
+    # v1.6 slot scheme: no .bak files; each file gets its prev/anchor slots.
     assert not list(tmp_path.glob("*.bak-*.docx"))
     for f in (a, c):
         d = safesave.slot_dir(f)

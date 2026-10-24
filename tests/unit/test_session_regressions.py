@@ -241,7 +241,7 @@ def test_an_out_of_range_outline_level_refuses(tmp_path):
 
 
 def _outline_based_doc(path):
-    """The NSU-template shape: headings expressed as direct outlineLvl,
+    """The outline-based-template shape: headings expressed as direct outlineLvl,
     no Heading styles anywhere."""
     d = Document()
     for t in ("Chapter One", "Body text one.", "Chapter Two",
@@ -390,7 +390,8 @@ def test_the_lite_table_tools_point_at_the_pack_that_has_the_rest(tool_name):
     fire either. The lite table tools now name them."""
     desc = getattr(srv, tool_name).__doc__ or ""
     assert "format_cells" in desc or "set_table_properties" in desc, desc
-    assert "media-forms" in desc, desc
+    # family surface: the pointer names the tool that holds them
+    assert "word_structure" in desc, desc
 
 
 def test_shading_repeat_header_and_widths_all_reach_the_xml(tmp_path):
@@ -502,7 +503,7 @@ def test_header_row_indices_reads_the_leading_flagged_run():
 
 
 # ==================================================================
-# the TOC-refresh note (W4)
+# the TOC-refresh note
 # ==================================================================
 
 
@@ -526,6 +527,6 @@ def test_the_bridge_still_iterates_members():
 
     from word_mcp.com import bridge
 
-    src = inspect.getsource(bridge.refresh_fields)
+    src = inspect.getsource(bridge._refresh_fields_in_word)
     assert "TablesOfContents(i).Update()" in src
     assert "doc.TablesOfContents.Update()" not in src

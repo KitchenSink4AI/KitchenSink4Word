@@ -26,7 +26,7 @@ import pytest
 
 from fastmcp import Client
 
-from word_mcp import __version__, packs, server
+from word_mcp import __version__, registry, server
 from word_mcp.core import sandbox, update_check
 
 
@@ -54,7 +54,7 @@ def test_names_the_product_the_agent_is_talking_to(info):
     said the brand. 2.1.1 added the identity block."""
     assert info["product"] == "KitchenSink4Word"
     assert info["package"] == "kitchensink4word"
-    assert info["homepage"] == "https://kitchensink4.ai/KitchenSink4Word/"
+    assert info["homepage"] == "https://community.kitchensink4.ai/word/"
 
 
 def test_names_the_rest_of_the_family(info):
@@ -66,25 +66,27 @@ def test_names_the_rest_of_the_family(info):
     assert "kitchensink4word" not in info["family"]
 
 
-def test_reports_the_surface_the_registry_holds(info):
+def test_reports_the_fixed_surface(info):
+    """FAMILY SURFACE: one fixed list, no packs, no startup mode."""
     surface = info["surface"]
-    assert surface == packs.surface_report()
-    assert surface["active_tools"] >= len(packs.pack_tools("lite"))
-    assert set(info["packs_available"]) == set(packs.pack_names())
+    assert surface["tools"] == 10 and surface["ops"] == 115
+    assert surface["read_only"] is False and surface["forbidden"] == []
+    for gone in ("packs_available", "startup_mode", "surface_locked", "startup_note"):
+        assert gone not in info
 
 
-def test_reports_the_startup_configuration(info):
-    assert info["startup_mode"] == "lite"
-    assert info["surface_locked"] is False
-    assert "lite core only" in info["startup_note"]
-
-
-def test_startup_configuration_follows_the_environment(monkeypatch):
-    monkeypatch.setenv("KS4W_MODE", "references,review")
-    monkeypatch.setenv("KS4W_PACK_POLICY", "locked")
-    out = server.get_server_info()
-    assert out["startup_mode"] == "references,review"
-    assert out["surface_locked"] is True
+def test_legacy_startup_settings_are_reported_ignored(monkeypatch):
+    from word_mcp import runtime
+    from word_mcp.settings import Settings
+    from word_mcp.surface import plan
+    # the limiting retired settings stop the
+    # start, so the ones still reported as ignored are the non-limiting ones.
+    p = plan.build(Settings.from_env({"KS4W_ALL_TOOLS": "true",
+                                      "KS4W_LOCK_TOOLS": "false"}))
+    with runtime.calling(p):
+        out = server.get_server_info()
+    assert out["surface"]["legacy_settings_ignored"] == ["KS4W_ALL_TOOLS", "KS4W_LOCK_TOOLS"]
+    assert out["surface"]["ops"] == 115
 
 
 def test_reports_the_host(info):
@@ -120,7 +122,7 @@ def test_word_tier_survives_a_machine_without_pywin32(monkeypatch):
 
 # ------------------------------------------- the Word registration probe
 #
-# BUG-001. The probe used to call pythoncom.CLSIDFromProgID, an attribute
+# The probe used to call pythoncom.CLSIDFromProgID, an attribute
 # pywin32 does not have, and one broad except turned the resulting
 # AttributeError into "no Word.Application registration found on this
 # machine". Users with Word installed, registered and running were told
@@ -220,7 +222,7 @@ def test_a_refused_read_is_a_probe_error_not_an_absent_word(monkeypatch):
 
 
 def test_an_unexpected_exception_is_a_probe_error_not_an_absent_word(monkeypatch):
-    """The BUG-001 shape itself: the probe blows up in a way nobody
+    """The original failure's shape: the probe blows up in a way nobody
     planned for, and the answer must be 'I could not tell', never 'you
     have no Word'."""
     _with_registry(monkeypatch, _FakeWinreg(errors={
@@ -475,10 +477,9 @@ def test_the_payload_is_json_serializable(info):
 # ------------------------------------------------------------ registration
 
 
-def test_registered_read_only_in_the_lite_core():
-    assert packs.pack_of("get_server_info") == "lite"
-    tool = packs._REGISTRY["lite"]["get_server_info"]
-    assert tool.annotations.readOnlyHint is True
+def test_registered_read_only_in_word_read():
+    spec = registry.REGISTRY["get_server_info"]
+    assert spec.group == "word_read" and spec.read_only is True
 
 
 def test_reachable_over_the_wire_at_startup():
@@ -486,8 +487,8 @@ def test_reachable_over_the_wire_at_startup():
     pack."""
 
     async def run():
-        async with Client(server.mcp) as client:
-            result = await client.call_tool("get_server_info", {})
+        async with Client(server.create_server()) as client:
+            result = await client.call_tool("word_read", {"op": "get_server_info"})
             return json.loads(result.content[0].text)
 
     payload = asyncio.run(run())
@@ -510,7 +511,7 @@ def test_reachable_over_the_wire_at_startup():
 
 def _handshake():
     async def run():
-        async with Client(server.mcp) as client:
+        async with Client(server.create_server()) as client:
             return client.initialize_result
 
     return asyncio.run(run())
@@ -537,7 +538,8 @@ def test_the_instructions_name_the_product_and_the_suite():
         "KitchenSink4Word (kitchensink4word on PyPI), part of the "
         "KitchenSink4AI suite. "
     ), f"instructions do not lead with the self-identification: {text[:120]!r}"
-    assert "Full-featured Word (.docx) editor" in text, (
+    from word_mcp.surface import copy
+    assert copy.INSTRUCTIONS in text, (
         "the self-identification replaced the instructions instead of "
         "leading them"
     )

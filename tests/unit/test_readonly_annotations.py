@@ -28,7 +28,7 @@ from pathlib import Path
 
 import pytest
 
-from word_mcp import packs, server  # noqa: F401  (the import registers tools)
+from word_mcp import registry, server  # noqa: F401  (the import registers ops)
 from word_mcp.core import readonly
 
 PACKAGE = Path(readonly.__file__).parent.parent
@@ -77,10 +77,13 @@ MUTATION_MARKERS = [
 
 #: Modules the walk stops at. Each is infrastructure a read can
 #: legitimately reach: xproc.py and serial.py are the cross-process and in-process locks,
-#: dialogs.py reads the OS window layer, and update_check.py reads the
-#: cached update line.
+#: dialogs.py reads the OS window layer, update_check.py reads the
+#: cached update line, and update_flow.py keeps the server's own notice
+#: setting (update-notices.json) in its state folder and runs the update
+#: the user chose. It touches no document, and it is called from the surface
+#: hook around a call, never from the body of any read operation.
 LEAF_MODULES = {"xproc.py", "serial.py", "dialogs.py",
-                "update_check.py"}
+                "update_check.py", "update_flow.py"}
 LEAF_FUNCTIONS = {"_screen_repair_async"}
 
 _MARKER_RE = re.compile("|".join(MUTATION_MARKERS))
@@ -148,22 +151,29 @@ def _reaches_mutation(index, name, seen=None, depth=0, trail=""):
     return None
 
 
+#: The family surface's derived op: stamp_anchors is
+#: get_document_view with stamp_anchors=true fixed, so it has no function of
+#: its own to classify; and the word_read form of get_document_view cannot
+#: stamp (its strict args refuse the argument), which makes it read-only on
+#: the wire although the FUNCTION is classified mutating.
+DERIVED = {"stamp_anchors"}
+READ_ONLY_ON_THE_WIRE = READ_ONLY_TOOLS | {"get_document_view"}
+
+
 def _registered() -> dict:
-    """tool name -> tool object, every pack, enabled or not."""
-    out = {}
-    for tools in packs._REGISTRY.values():
-        out.update(tools)
-    return out
+    """op name -> OpSpec, every op of the fixed surface (functions only)."""
+    return {n: s for n, s in registry.public_ops().items() if n not in DERIVED}
 
 
 def test_every_registered_tool_carries_an_explicit_hint():
-    missing = []
-    for name, tool in sorted(_registered().items()):
-        annotations = getattr(tool, "annotations", None)
-        if annotations is None or annotations.readOnlyHint is None:
-            missing.append(name)
-    assert not missing, (
-        f"these tools reach tools/list with no readOnlyHint: {missing}")
+    missing = [n for n, s in sorted(registry.public_ops().items())
+               if not isinstance(s.read_only, bool)]
+    assert not missing, f"these ops carry no read-only classification: {missing}"
+
+
+def test_the_read_form_of_get_document_view_cannot_stamp():
+    assert "stamp_anchors" not in registry.REGISTRY["get_document_view"].args.model_fields
+    assert registry.REGISTRY["stamp_anchors"].read_only is False
 
 
 def test_the_classification_covers_the_whole_surface():
@@ -180,13 +190,12 @@ def test_the_classification_covers_the_whole_surface():
 
 def test_read_only_set_matches_the_hand_audited_allowlist():
     on_the_wire = {
-        name for name, tool in _registered().items()
-        if tool.annotations.readOnlyHint is True
+        name for name, spec in registry.public_ops().items() if spec.read_only
     }
-    assert on_the_wire == READ_ONLY_TOOLS, (
+    assert on_the_wire == READ_ONLY_ON_THE_WIRE, (
         "the read-only group changed. Added: "
-        f"{sorted(on_the_wire - READ_ONLY_TOOLS)}; removed: "
-        f"{sorted(READ_ONLY_TOOLS - on_the_wire)}. Classify the tool by "
+        f"{sorted(on_the_wire - READ_ONLY_ON_THE_WIRE)}; removed: "
+        f"{sorted(READ_ONLY_ON_THE_WIRE - on_the_wire)}. Classify the tool by "
         "reading its implementation, then update BOTH this allowlist and "
         "core/readonly.py.")
 
@@ -216,5 +225,7 @@ def test_an_unclassified_tool_raises_rather_than_defaulting():
 
 
 def test_the_hint_matches_the_module_for_every_tool():
-    for name, tool in _registered().items():
-        assert tool.annotations.readOnlyHint is readonly.read_only_hint(name)
+    for name, spec in _registered().items():
+        if name == "get_document_view":
+            continue  # E8, asserted above
+        assert spec.read_only is readonly.read_only_hint(name)

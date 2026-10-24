@@ -30,7 +30,7 @@ from pathlib import Path
 from lxml import etree
 
 from ..core.errors import TargetNotFound, UnsupportedStructure, WordMcpError
-from ..core.package import DocxPackage, qn
+from ..core.package import DocxPackage, part_key, qn
 from ..core.sandbox import check_path
 
 _CT_NS = "http://schemas.openxmlformats.org/package/2006/content-types"
@@ -82,10 +82,21 @@ def _image_size_px(data: bytes, ext: str) -> tuple[int, int] | None:
 
 
 def _next_docpr_id(pkg: DocxPackage) -> int:
-    ids = [
-        int(el.get("id", "0"))
-        for el in pkg.root().iter(f"{{{_WP}}}docPr")
-    ]
+    """A drawing id unique across the WHOLE document: the body, every
+    header and footer, and the notes (a logo in the header and a
+    picture in the body used to get the same id)."""
+    from .stories import base_of, story_parts
+
+    base = base_of(pkg)
+    ids = []
+    for part in ["word/document.xml", *story_parts(base)]:
+        if not base.has_part(part):
+            continue
+        for el in base.root(part).iter(f"{{{_WP}}}docPr"):
+            try:
+                ids.append(int(el.get("id", "0")))
+            except ValueError:
+                continue
     return max(ids, default=0) + 1
 
 
@@ -97,8 +108,9 @@ def _embed_media(pkg: DocxPackage, data: bytes, ext: str) -> tuple[str, str]:
     relationship. Returns (relationship id, media part name).
     """
     n = 1
-    while pkg.has_part(f"word/media/image{n}{ext}") or any(
-        name.startswith(f"word/media/image{n}.") for name in pkg.part_names()
+    # free ignoring case: part names compare that way in a package
+    while pkg.find_part(f"word/media/image{n}{ext}") is not None or any(
+        name.lower().startswith(f"word/media/image{n}.") for name in pkg.part_names()
     ):
         n += 1
     media_part = f"word/media/image{n}{ext}"
@@ -133,6 +145,18 @@ def _embed_media(pkg: DocxPackage, data: bytes, ext: str) -> tuple[str, str]:
     return rid, media_part
 
 
+def image_width_points(width_pt, key: str = "width_pt"):
+    """A display size in points: more than 0 and at most Word's 1584 (22
+    inches). Text such as "144pt" is read; anything that is no number
+    refuses."""
+    from .text import PAGE_PT_MAX, as_points
+
+    points = as_points(key, width_pt)
+    if points <= 0:
+        raise WordMcpError(f"{key} must be positive")
+    return as_points(key, points, 0, PAGE_PT_MAX)
+
+
 def _display_extent(
     data: bytes, ext: str, width_pt: float | None
 ) -> tuple[int, int]:
@@ -145,7 +169,7 @@ def _display_extent(
     else:
         native_w_emu = native_h_emu = int(3 * EMU_PER_INCH)
     if width_pt:
-        cx = int(width_pt * EMU_PER_PT)
+        cx = int(image_width_points(width_pt) * EMU_PER_PT)
     else:
         cx = min(native_w_emu, int(6.5 * EMU_PER_INCH))
     cy = int(cx * native_h_emu / native_w_emu)
@@ -218,8 +242,8 @@ def add_image(
         raise WordMcpError(
             f"unsupported image type {ext}; use {sorted(_EXT_TYPES)}"
         )
-    if width_pt is not None and width_pt <= 0:
-        raise WordMcpError("width_pt must be positive")
+    if width_pt is not None:
+        width_pt = image_width_points(width_pt)
     if wrap is None and (position is not None or z_order is not None):
         raise WordMcpError(
             "position and z_order describe a floating image, so they need a "
@@ -472,8 +496,12 @@ def _build_position(
             )
         etree.SubElement(el, f"{{{_WP}}}align").text = value
     else:
+        from .text import PAGE_PT_MAX, as_points
+
+        # Text such as "72" or "72pt" is read as points.
+        offset = as_points("offset_pt", offset, -PAGE_PT_MAX, PAGE_PT_MAX)
         etree.SubElement(el, f"{{{_WP}}}posOffset").text = str(
-            int(round(float(offset) * EMU_PER_PT))
+            int(round(offset * EMU_PER_PT))
         )
     return el
 
@@ -494,9 +522,13 @@ def _dist_attrs(distance_pt: dict | None) -> dict[str, str]:
             raise WordMcpError(
                 f"unknown distance side {key!r}; use top, bottom, left, right"
             )
-        if float(value) < 0:
+        from .text import PAGE_PT_MAX, as_points
+
+        points = as_points(f"distance_pt.{name}", value)
+        if points < 0:
             raise WordMcpError("distance_pt values cannot be negative")
-        out[name] = int(round(float(value) * EMU_PER_PT))
+        points = as_points(f"distance_pt.{name}", points, 0, PAGE_PT_MAX)
+        out[name] = int(round(points * EMU_PER_PT))
     return {
         "distT": str(out["top"]), "distB": str(out["bottom"]),
         "distL": str(out["left"]), "distR": str(out["right"]),
@@ -752,7 +784,10 @@ def list_images(pkg: DocxPackage) -> list[dict]:
     out = []
     for i, blip in enumerate(pkg.root().iter(f"{{{_A}}}blip")):
         rid = blip.get(f"{{{_R_NS}}}embed")
-        entry = {"index": i, "rel_id": rid, "target": rid_target.get(rid)}
+        # image_id: the number insert_caption and set_image take
+        # (with only "index" and "rel_id" here, the model sent
+        # the rel_id). index stays for callers that read it.
+        entry = {"image_id": i, "index": i, "rel_id": rid, "target": rid_target.get(rid)}
         container = _drawing_container(blip)
         if container is not None:
             extent = container.find(f"{{{_WP}}}extent")
@@ -768,9 +803,28 @@ def list_images(pkg: DocxPackage) -> list[dict]:
                 entry["in_alternate_content"] = True
             if _inside_textbox(container):
                 entry["in_textbox"] = True
+        tracked = _tracked_state(blip)
+        if tracked:
+            entry.update(tracked)
         out.append(entry)
     out.extend(_list_vml_images(pkg, rid_target, start=len(out)))
     return out
+
+
+_TRACKED_STATE = {"ins": "inserted", "del": "deleted", "moveTo": "moved here",
+                  "moveFrom": "moved away"}
+
+
+def _tracked_state(el: etree._Element) -> dict:
+    """{"tracked": "inserted" | "deleted" | ..., "tracked_by": author} for a
+    picture inside a tracked change, else {}."""
+    node = el.getparent()
+    while node is not None and node.tag != qn("w:p"):
+        if node.tag in (qn("w:ins"), qn("w:del"), qn("w:moveTo"), qn("w:moveFrom")):
+            return {"tracked": _TRACKED_STATE[etree.QName(node).localname],
+                    "tracked_by": node.get(qn("w:author"))}
+        node = node.getparent()
+    return {}
 
 
 def _list_vml_images(
@@ -812,8 +866,7 @@ def resize_image(pkg: DocxPackage, image_index: int, *, width_pt: float) -> dict
     wp:inline and wp:anchor, so a floating image resizes like an inline
     one and keeps its position and wrap.
     """
-    if width_pt <= 0:
-        raise WordMcpError("width_pt must be positive")
+    width_pt = image_width_points(width_pt)
     blip = _blip_at(pkg, image_index)
     container = _drawing_container(blip)
     if container is None:
@@ -828,7 +881,10 @@ def resize_image(pkg: DocxPackage, image_index: int, *, width_pt: float) -> dict
     new_cy = int(new_cx * old_cy / old_cx)
     extent.set("cx", str(new_cx))
     extent.set("cy", str(new_cy))
-    for xfrm_ext in container.iter(f"{{{_A}}}ext"):
+    # Only the shape's own size element takes cx and cy. The a:ext elements
+    # of an extension list (the blip's useLocalDpi, docPr's creationId) share
+    # the name but allow a uri attribute only.
+    for xfrm_ext in container.iterfind(f".//{{{_A}}}xfrm/{{{_A}}}ext"):
         xfrm_ext.set("cx", str(new_cx))
         xfrm_ext.set("cy", str(new_cy))
     pkg.mark_dirty()
@@ -1067,6 +1123,40 @@ def _to_inline(anchor: etree._Element) -> etree._Element:
     return inline
 
 
+def _other_uses_of_media(pkg: DocxPackage, part: str, blip, rid: str) -> int:
+    """How many other places show the media part ``part``: another use of
+    the same relationship in the body (a second picture with the same
+    r:embed, a VML imagedata, a link), and every other relationship, in any
+    part, whose target is ``part``."""
+    from ..core.package import part_key, resolve_target, rels_source
+
+    count = 0
+    for el in pkg.root().iter():
+        if el is blip or not isinstance(el.tag, str):
+            continue
+        for name, value in el.attrib.items():
+            if value == rid and name.startswith(f"{{{_R_NS}}}"):
+                count += 1
+    want = part_key(part)
+    for rels in pkg.part_names():
+        source = rels_source(rels)
+        if source is None:
+            continue
+        try:
+            rel_root = pkg.root(rels)
+        except Exception:  # noqa: BLE001 - a part this server cannot read names nothing here
+            continue
+        for rel in rel_root:
+            if not isinstance(rel.tag, str) or (rel.get("TargetMode") or "").lower() == "external":
+                continue
+            if source == "word/document.xml" and rel.get("Id") == rid:
+                continue
+            target = resolve_target(source, rel.get("Target"))
+            if target and part_key(target) == want:
+                count += 1
+    return count
+
+
 def replace_image(pkg: DocxPackage, image_index: int, new_image_path: str) -> dict:
     """Swap an image's bytes, keeping placement and display size.
 
@@ -1085,32 +1175,235 @@ def replace_image(pkg: DocxPackage, image_index: int, new_image_path: str) -> di
     if not 0 <= image_index < len(blips):
         raise TargetNotFound(f"image index {image_index} out of range")
     rid = blips[image_index].get(f"{{{_R_NS}}}embed")
-    rels_root = pkg.root("word/_rels/document.xml.rels")
-    target = next((r.get("Target") for r in rels_root if r.get("Id") == rid), None)
-    if target is None:
+    # the part the document has (a missing one is written at its name)
+    part = pkg.rel_name("word/document.xml", rid)
+    if part is None:
         raise TargetNotFound(f"no relationship for image {image_index}")
-    part = "word/" + target.lstrip("/")
-    old_ext = "." + part.rsplit(".", 1)[1].lower()
+    old_ext = "." + part.rsplit(".", 1)[-1].lower()
     if old_ext != ext:
         raise WordMcpError(
             f"replacement must be the same type as the original ({old_ext}); "
             "or add a new image and delete this one"
         )
-    pkg.set_raw_part(part, src.read_bytes())
+    others = _other_uses_of_media(pkg, part, blips[image_index], rid)
+    if others:
+        # Another picture shows this part too (the same relationship used
+        # twice, or another relationship to the same part, here or in a
+        # header, footer or note): it stays as it is, and the named picture
+        # gets a part of its own.
+        new_rid, new_part = _embed_media(pkg, src.read_bytes(), ext)
+        blips[image_index].set(f"{{{_R_NS}}}embed", new_rid)
+        pkg.mark_dirty()
+    else:
+        pkg.set_raw_part(part, src.read_bytes())
     container = _drawing_container(blips[image_index])
     placement = (
         "anchored" if container is not None and _local(container) == "anchor"
         else "inline"
     )
-    out = {"replaced": part, "placement": placement}
+    out = {"replaced": new_part if others else part, "placement": placement}
+    if others:
+        out["shared_part_kept"] = (
+            f"{part} is shown by {others} other picture(s) too, so it was left as it was "
+            f"and this picture now has its own part, {new_part}.")
     if placement == "anchored":
         out.update(describe_anchor(container))
     return out
 
 
+# ------------------------------------------------------- tracked replacement
+#
+# A tracked picture swap is recorded the way Word records one made with
+# Track Changes on: the run holding the old drawing is marked deleted, and
+# a copy of it pointing at the new picture is inserted beside it. The copy
+# is a new picture in every way Word checks: its own relationship and media
+# part, extents for its own proportions, a drawing id no other drawing in
+# the document uses, no Word 2010 drawing ids (Word gives it fresh ones),
+# and no SVG of the old picture riding along in its blip.
+
+_W14_DRAWING = "http://schemas.microsoft.com/office/word/2010/wordprocessingDrawing"
+
+
+def _tracked_extent(container, data: bytes, ext: str, *, keep_width: bool,
+                    width_pt: float | None) -> tuple[int, int]:
+    """Display size of the new picture in EMU: width_pt when given, else the
+    old picture's width (keep_width) or the new picture's own size, with
+    the height from the new picture's proportions. A picture whose pixel
+    size cannot be read keeps the old box's proportions."""
+    extent = container.find(f"{{{_WP}}}extent")
+    old_cx, old_cy = int(extent.get("cx")), int(extent.get("cy"))
+    px = _image_size_px(data, ext)
+    if width_pt is not None:
+        cx = int(image_width_points(width_pt) * EMU_PER_PT)
+    elif keep_width or not px:
+        cx = old_cx
+    else:
+        return _display_extent(data, ext, None)
+    if not px:
+        return cx, int(cx * old_cy / old_cx) if old_cx else old_cy
+    return cx, int(cx * px[1] / px[0])
+
+
+def _swap_drawing(run: etree._Element, *, rid: str, docpr_id: int, name: str,
+                  cx: int, cy: int) -> etree._Element:
+    """A copy of a drawing run that shows the picture behind rid."""
+    import copy as _copy
+
+    new = _copy.deepcopy(run)
+    blip = next(new.iter(f"{{{_A}}}blip"))
+    blip.set(f"{{{_R_NS}}}embed", rid)
+    blip.attrib.pop(f"{{{_R_NS}}}link", None)
+    # An SVG version of the OLD picture rides in the blip's extensions;
+    # left there, Word would show it for the new picture.
+    for ext in list(blip.iter(f"{{{_A}}}ext")):
+        if any(k.startswith(f"{{{_R_NS}}}") for el in ext.iter() for k in el.attrib):
+            ext.getparent().remove(ext)
+    for ext_lst in list(blip.iter(f"{{{_A}}}extLst")):
+        if len(ext_lst) == 0:
+            ext_lst.getparent().remove(ext_lst)
+    container = _drawing_container(blip)
+    for attr in ("anchorId", "editId"):
+        container.attrib.pop(f"{{{_W14_DRAWING}}}{attr}", None)
+    extent = container.find(f"{{{_WP}}}extent")
+    extent.set("cx", str(cx))
+    extent.set("cy", str(cy))
+    for size in container.iterfind(f".//{{{_PIC}}}spPr/{{{_A}}}xfrm/{{{_A}}}ext"):
+        size.set("cx", str(cx))
+        size.set("cy", str(cy))
+    docpr = container.find(f"{{{_WP}}}docPr")
+    if docpr is not None:
+        docpr.set("id", str(docpr_id))
+        docpr.set("name", f"Picture {docpr_id}")
+    for cnv in container.iter(f"{{{_PIC}}}cNvPr"):
+        cnv.set("id", str(docpr_id))
+        cnv.set("name", name)
+    return new
+
+
+def _next_run_after(p: etree._Element, run: etree._Element) -> etree._Element | None:
+    """The first run after `run` in the paragraph (not one inside it)."""
+    seen = False
+    for r in p.iter(qn("w:r")):
+        if r is run:
+            seen = True
+            continue
+        if seen and not _contains_el(run, r):
+            return r
+    return None
+
+
+def _contains_el(ancestor: etree._Element, el: etree._Element) -> bool:
+    node = el
+    while node is not None:
+        if node is ancestor:
+            return True
+        node = node.getparent()
+    return False
+
+
+def replace_image_tracked(
+    pkg: DocxPackage,
+    image_index: int,
+    new_image_path: str,
+    *,
+    author: str,
+    keep_width: bool = True,
+    width_pt: float | None = None,
+) -> dict:
+    """Swap an image for another as a tracked change: the old drawing is
+    marked deleted and the new one inserted beside it, keeping placement
+    (inline or floating, wrap, position, z-order) and alt text. The new
+    picture may be any supported type. Inside an insertion by the same
+    author the old picture goes and the new one takes its place in that
+    insertion, as Word does."""
+    import itertools
+
+    from . import _tracked
+
+    check_path(new_image_path, "read image file")
+    src = Path(new_image_path)
+    if not src.exists():
+        raise TargetNotFound(f"image file not found: {new_image_path}")
+    ext = src.suffix.lower()
+    if ext not in _EXT_TYPES:
+        raise WordMcpError(f"unsupported image type {ext}; use {sorted(_EXT_TYPES)}")
+    if width_pt is not None:
+        width_pt = image_width_points(width_pt)
+    blip = _blip_at(pkg, image_index)
+    container = _drawing_container(blip)
+    if container is None:
+        raise UnsupportedStructure(
+            "this image is not in a DrawingML inline or anchor container (a "
+            "legacy VML picture, most likely); swap it in Word")
+    if _inside_alternate_content(container):
+        raise UnsupportedStructure(
+            "this image sits inside an mc:AlternateContent pair, so the same "
+            "picture is described twice; a tracked swap of one branch would "
+            "leave the two disagreeing, so this call refuses. Swap it in Word.")
+    drawing = container.getparent()
+    run = drawing.getparent() if drawing is not None else None
+    if (drawing is None or drawing.tag != qn("w:drawing") or run is None
+            or run.tag != qn("w:r")):
+        raise UnsupportedStructure(
+            "this image is not held by a plain drawing run, so a tracked swap "
+            "cannot mark it; swap it in Word")
+    p = run.getparent()
+    while p is not None and p.tag != qn("w:p"):
+        p = p.getparent()
+    if p is None:
+        raise UnsupportedStructure("this image is not inside a paragraph")
+    wrapper = _tracked.revision_of(run, p)
+    if wrapper is not None and wrapper.tag != qn("w:ins"):
+        state = "deleted" if etree.QName(wrapper).localname in ("del", "moveFrom") else "moved"
+        who = wrapper.get(qn("w:author")) or "an unnamed author"
+        raise UnsupportedStructure(
+            f"image {image_index} is already marked {state} by {who}, so it "
+            "cannot be swapped again; list_elements type='images' shows each "
+            "picture's tracked state, and a picture inserted in its place has "
+            "its own image_id.")
+
+    root = pkg.root()
+    ids = itertools.count(_tracked.next_rev_id(root))
+    pieces = _tracked._explode(run, ids)
+    run = next(r for r in pieces if r.find(qn("w:drawing")) is not None)
+    rejected_before = _tracked.reject_view(p)
+
+    data = src.read_bytes()
+    rid, media_part = _embed_media(pkg, data, ext)
+    cx, cy = _tracked_extent(container, data, ext, keep_width=keep_width,
+                             width_pt=width_pt)
+    new_run = _swap_drawing(run, rid=rid, docpr_id=_next_docpr_id(pkg),
+                            name=src.name, cx=cx, cy=cy)
+    date = _tracked.now_iso()
+    in_place = _tracked.place_run(p, new_run, left=run, right=_next_run_after(p, run),
+                                  author=author, ids=ids, date=date, climb=False)
+    _tracked.delete_runs(p, [run], author=author, ids=ids, date=date)
+    if _tracked.reject_view(p) != rejected_before:
+        raise WordMcpError(
+            "the tracked picture swap did not come out as planned, so nothing "
+            "was saved; swap this picture in Word")
+    pkg.mark_dirty()
+    new_blip = next(new_run.iter(f"{{{_A}}}blip"))
+    new_index = next(i for i, b in enumerate(root.iter(f"{{{_A}}}blip")) if b is new_blip)
+    out = {
+        "replaced_tracked": image_index,
+        "image_id": new_index,
+        "image_added": media_part,
+        "placement": "anchored" if _local(container) == "anchor" else "inline",
+        "width_pt": round(cx / EMU_PER_PT, 1),
+        "height_pt": round(cy / EMU_PER_PT, 1),
+    }
+    if in_place:
+        out["in_place"] = True
+    docpr = _drawing_container(new_blip).find(f"{{{_WP}}}docPr")
+    if docpr is not None and docpr.get("descr"):
+        out["alt_text_kept"] = docpr.get("descr")
+    return out
+
+
 # ----------------------------------------------------------- delete (v2 ops)
 #
-# v1 had no image deletion path (a gap that the
+# v1 had no image deletion path (a parity gap the
 # delete_element multiplex closes). These helpers are additive: nothing
 # above this line changed.
 
@@ -1133,7 +1426,7 @@ def _remove_pkg_part(pkg: DocxPackage, name: str) -> bool:
     pkg._dirty.discard(name)
     ct_root = pkg.root("[Content_Types].xml")
     for o in list(ct_root.findall(f"{{{_CT_NS}}}Override")):
-        if o.get("PartName") == "/" + name:
+        if part_key(o.get("PartName") or "") == part_key(name):
             ct_root.remove(o)
             pkg.mark_dirty("[Content_Types].xml")
     return True
@@ -1142,23 +1435,13 @@ def _remove_pkg_part(pkg: DocxPackage, name: str) -> bool:
 def _target_referenced(pkg: DocxPackage, part: str) -> bool:
     """True when ANY remaining .rels part in the package still targets
     `part` (header/footer/notes rels keep shared media alive)."""
-    import posixpath
-
     for name in pkg.part_names():
-        if not name.endswith(".rels"):
+        if not name.lower().endswith(".rels"):
             continue
-        base = name.split("/_rels/", 1)[0] if "/_rels/" in name else ""
         for rel in pkg.root(name):
-            if rel.get("TargetMode") == "External":
+            if (rel.get("TargetMode") or "").lower() == "external":
                 continue
-            target = rel.get("Target") or ""
-            if target.startswith("/"):
-                resolved = posixpath.normpath(target.lstrip("/"))
-            elif base:
-                resolved = posixpath.normpath(posixpath.join(base, target))
-            else:
-                resolved = posixpath.normpath(target)
-            if resolved == part:
+            if pkg.rels_target_part(name, rel.get("Target")) == part:
                 return True
     return False
 
@@ -1217,7 +1500,7 @@ def delete_image(pkg: DocxPackage, image_index: int) -> dict:
     if not 0 <= image_index < len(blips):
         raise TargetNotFound(
             f"image index {image_index} out of range ({len(blips)} images; "
-            "see list_images)"
+            "see list_elements type='images')"
         )
     blip = blips[image_index]
     rid = blip.get(f"{{{_R_NS}}}embed")
@@ -1237,11 +1520,7 @@ def delete_image(pkg: DocxPackage, image_index: int) -> dict:
     part_removed = False
     if rid is not None and pkg.has_part(rels_part):
         rels_root = pkg.root(rels_part)
-        target = next(
-            (r.get("Target") for r in rels_root if r.get("Id") == rid), None
-        )
-        if target is not None and not target.startswith(".."):
-            media_part = "word/" + target.lstrip("/")
+        media_part = pkg.rel_part("word/document.xml", rid)
         still_used = any(
             b.get(f"{{{_R_NS}}}embed") == rid
             for b in pkg.root().iter(f"{{{_A}}}blip")

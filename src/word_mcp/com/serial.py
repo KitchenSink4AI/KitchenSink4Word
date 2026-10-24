@@ -1,6 +1,6 @@
-"""Process-wide COM serialization .
+"""Process-wide COM serialization.
 
-Word's COM interface is single-threaded (STA). Stress testing showed that
+Word's COM interface is single-threaded (STA). The stress test proved that
 concurrent tool calls reaching the Word proxy interleave at the character
 level (garbled Range.Text writes), collide on the save temp-file swap
 (modal dialogs), and starve invisible instances (30-minute hangs). The fix
@@ -19,7 +19,7 @@ The lock is an RLock: nested acquisitions on one thread are legal (a
 bridge helper called under an already-held lock must not deadlock).
 
 Scope honesty: this lock serializes THIS server process only. That was
-the whole scope until concurrency testing measured what it
+the whole scope until a concurrency measurement showed what it
 left open — two server processes against one Word instance overlapped in
 49 of 50 operation pairs, double-applied a find-then-assign replace, and
 leaked DisplayAlerts to wdAlertsNone. Cross-PROCESS serialization is a
@@ -32,7 +32,7 @@ Individual operations are fast; serialization latency is negligible
 (report finding). Status reporting (lock_snapshot) lets com_word_status
 tell callers honestly when a call would queue.
 
-NO LATE ENTRY. A caller that
+NO LATE ENTRY (found in a release review of 2.2.1). A caller that
 waits on this lock without a bound can outlive its client: behind a hung
 invisible Word, which nothing force-ends any more, a live edit or a save
 sat queued after the client had given up, the client retried, and both
@@ -58,6 +58,8 @@ _state_lock = threading.Lock()
 _current: dict | None = None      # {name, thread, started_wall, started_mono}
 _last: dict | None = None         # {name, duration_ms, waited_ms, finished_wall}
 _depth = 0                        # re-entrant depth on the owning thread
+_outcome: dict = {}               # the running op's outcome
+_overrides: dict = {}             # name -> outcome forced by a cancellation
 _serialized_total = 0             # ops that ran under the lock
 _waited_total_ms = 0.0            # cumulative wait time across ops
 
@@ -125,7 +127,10 @@ def com_operation(name: str, *, refuse_if_busy: bool = False):
                     ),
                     "waited_ms": round(waited_ms, 1),
                     "finished_wall": time.time(),
+                    **_outcome,
+                    **_overrides.pop(name, {}),
                 }
+                _outcome.clear()
                 _current = None
         COM_LOCK.release()
 
@@ -151,6 +156,29 @@ def serialized(name: str, *, refuse_if_busy: bool = False):
     return deco
 
 
+def record_outcome(ok: bool, *, error_code: str | None = None,
+                   output: str | None = None) -> None:
+    """The running operation's outcome, kept in last_op when it ends, so a
+    result that outlives its client is not lost."""
+    with _state_lock:
+        _outcome.clear()
+        _outcome["ok"] = ok
+        if error_code:
+            _outcome["error_code"] = error_code
+        if output:
+            _outcome["output"] = output
+
+
+def record_outcome_override(name: str, **outcome) -> None:
+    """A cancelled operation's outcome: applied when it ends, or to last_op
+    when it already has."""
+    with _state_lock:
+        if _current is None and _last is not None and _last.get("name") == name:
+            _last.update(outcome)
+        else:
+            _overrides[name] = dict(outcome)
+
+
 def lock_snapshot() -> dict:
     """Contention report for com_word_status: is a COM operation running
     right now, what is it, and how long has it held the lock. last_op
@@ -173,6 +201,9 @@ def lock_snapshot() -> dict:
                 "duration_ms": _last["duration_ms"],
                 "waited_ms": _last["waited_ms"],
             }
+            for key in ("ok", "error_code", "output", "cancelled"):
+                if key in _last:
+                    out["last_op"][key] = _last[key]
         return out
 
 

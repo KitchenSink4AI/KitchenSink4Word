@@ -57,9 +57,17 @@ from ..core.errors import (
     WordMcpError,
 )
 from ..core.package import DocxPackage, qn
+from . import _flow
+from . import objrender as _objrender
 from . import read as _rd
 
 _DETAILS = ("structure", "text", "full")
+
+#: an unscoped view larger than this many tokens (characters
+#: / 4, Word's own counter) comes back as the outline with each section's
+#: size instead. 30k passes articles and single chapters whole and guards
+#: the multi-chapter documents that would swamp an agent's context.
+VIEW_GUARD_TOKENS = 30_000
 _NOTES_MODES = ("refs", "inline")
 
 _SUFFIX_SHORT = 4
@@ -84,8 +92,8 @@ def _volatile_digest(kind: str, index: int, text: str) -> str:
 
 
 def _table_dims(tbl: etree._Element) -> tuple[int, int]:
-    rows = tbl.findall(qn("w:tr"))
-    cols = max((len(tr.findall(qn("w:tc"))) for tr in rows), default=0)
+    rows = _flow.rows(tbl)
+    cols = max((len(_flow.cells(tr)) for tr in rows), default=0)
     return len(rows), cols
 
 
@@ -99,7 +107,7 @@ def anchor_map(pkg: DocxPackage) -> dict:
     """Every body block with its anchor digest.
 
     Returns {"paragraphs": [rec], "tables": [rec], "items": keepalive}.
-    Each rec: {kind, index, el, digest, volatile}. CAUTION (lxml
+    Each rec: {kind, index, el, digest, volatile}. CAUTION (the lxml
     lesson): the "items" list MUST stay referenced for as long as the recs
     are used; lxml keeps at most one live proxy per node, and identity
     comparisons on recs' elements are only safe while that list is alive.
@@ -240,13 +248,13 @@ def resolve_anchor(pkg: DocxPackage, anchor: str) -> dict:
     }
     if m.group("row") is not None:
         row, col = int(m.group("row")) - 1, int(m.group("col")) - 1
-        trs = rec["el"].findall(qn("w:tr"))
+        trs = _flow.rows(rec["el"])
         if not 0 <= row < len(trs):
             raise TargetNotFound(
                 f"anchor {anchor!r}: row {row + 1} out of range, the table "
                 f"has {len(trs)} row(s) (rNcN is 1-based)"
             )
-        tcs = trs[row].findall(qn("w:tc"))
+        tcs = _flow.cells(trs[row])
         if not 0 <= col < len(tcs):
             raise TargetNotFound(
                 f"anchor {anchor!r}: column {col + 1} out of range, row "
@@ -270,8 +278,8 @@ def resolve_anchor(pkg: DocxPackage, anchor: str) -> dict:
 
 def stamp_anchors(pkg: DocxPackage) -> dict:
     """Write a w14:paraId to every paragraph in document.xml that lacks
-    one, making anchors durable. EXPLICIT OPT-IN MUTATION (reads never mutate);
-    the server only calls this behind
+    one, making anchors durable. EXPLICIT OPT-IN MUTATION (reads never
+    mutate); the server only calls this behind
     stamp_anchors=true, through the normal lock/backup/save cycle. Ids are
     random 8-hex values in Word's valid range, unique in the document."""
     existing: set[str] = set()
@@ -306,18 +314,18 @@ def _pipe_cell(text: str) -> str:
 
 def _cell_texts(tr: etree._Element) -> list[str]:
     return [
-        "\n".join(_rd.paragraph_text(p) for p in tc.findall(qn("w:p")))
-        for tc in tr.findall(qn("w:tc"))
+        "\n".join(_rd.paragraph_text(p) for p in _flow.cell_paragraphs(tc))
+        for tc in _flow.cells(tr)
     ]
 
 
 def _table_lines(tbl: etree._Element, anchor: str, index: int) -> list[str]:
     rows, cols = _table_dims(tbl)
     head = f"[t:{anchor}] table {rows}x{cols} (cells t:{anchor}:rNcN, 1-based)"
-    trs = tbl.findall(qn("w:tr"))
+    trs = _flow.rows(tbl)
     texts = [_cell_texts(tr) for tr in trs]
     nested = any(tc.find(qn("w:tbl")) is not None
-                 for tr in trs for tc in tr.findall(qn("w:tc")))
+                 for tr in trs for tc in _flow.cells(tr))
     merged = tbl.find(f".//{qn('w:vMerge')}") is not None or (
         tbl.find(f".//{qn('w:gridSpan')}") is not None
     )
@@ -431,6 +439,39 @@ def _scope_range(pkg: DocxPackage, scope, entries: list[dict]) -> tuple:
     )
 
 
+def _size_guard(lines: list[str], entries: list[dict], p_anchor: dict, name: str,
+                mode: str) -> dict | None:
+    """None when the view fits; otherwise the outline with per-section
+    token sizes and how to ask for one section."""
+    total = round(len("\n".join(lines)) / 4)
+    if total <= VIEW_GUARD_TOKENS:
+        return None
+    heads = {f"[{p_anchor[e['paragraph_index']]}] " + "#" * e["level"] + " ": e
+             for e in entries}
+    sizes: list[list] = []
+    current = None
+    preamble = 0
+    for line in lines:
+        hit = next((e for prefix, e in heads.items() if line.startswith(prefix)), None)
+        if hit is not None:
+            current = [hit, 0]
+            sizes.append(current)
+        if current is None:
+            preamble += len(line) + 1
+        else:
+            current[1] += len(line) + 1
+    out_lines = [f"# {name} (outline only, anchors={mode})",
+                 f"This view would be about {total:,} tokens, more than {VIEW_GUARD_TOKENS:,}, "
+                 "so only the outline is shown. Pass scope {\"outline\": \"<path>\"} for one "
+                 "section, or scope {\"paragraphs\": {\"start\": 0}} for everything."]
+    for e, chars in sizes:
+        out_lines.append(f"[{p_anchor[e['paragraph_index']]}] {e['path']} {e['text']} "
+                         f"(~{round(chars / 4):,} tokens)")
+    return {"view": "\n".join(out_lines), "blocks": len(sizes), "anchor_mode": mode,
+            "detail": "outline", "too_large": True, "approx_tokens": total,
+            "note": f"~{total:,} tokens; pass scope: {{\"outline\": \"{sizes[0][0]['path'] if sizes else '1'}\"}}"}
+
+
 def get_document_view(
     pkg: DocxPackage,
     scope=None,
@@ -458,7 +499,7 @@ def get_document_view(
         )
 
     amap = anchor_map(pkg)
-    _keepalive = amap["items"]  # noqa: F841 (proxy identity, lxml lesson)
+    _keepalive = amap["items"]  # noqa: F841 (proxy identity, the lxml lesson)
     p_disp = display_anchors(amap["paragraphs"])
     t_disp = display_anchors(amap["tables"])
     p_anchor = {rec["index"]: p_disp[i]
@@ -504,6 +545,15 @@ def get_document_view(
             )
         )
 
+    # ----- say what this detail level leaves out
+    if detail != "full":
+        n_rev = len(_rd.get_tracked_changes(pkg))
+        n_com = len(_rd.get_comments(pkg))
+        hidden = [f"{n} {word}{'s' if n != 1 else ''}"
+                  for n, word in ((n_rev, "revision"), (n_com, "comment")) if n]
+        if hidden:
+            lines.append(f"Not shown: {', '.join(hidden)} (use detail=\"full\").")
+
     # ----- comment / revision legend at detail=full
     if detail == "full":
         comments = _rd.get_comments(pkg)
@@ -535,9 +585,46 @@ def get_document_view(
             section_paras[hidx] = max(0, nxt - hidx - 1)
 
     # ----- blocks
+    rels = _objrender._Rels(pkg)
+    # A table of contents sits in a body-level content control, which the
+    # block walk does not visit; it is shown as [TOC] where it stands. Any
+    # other block-level content control (a form section, a bibliography),
+    # custom XML markup or compatibility branch holds text Word shows: its
+    # paragraphs are shown in their place, marked [control] or [wrapped],
+    # without an anchor (they are not addressable by index).
+    toc_before: dict[int, list[str]] = {}
+    seen_items = 0
+    seen_tables = 0                  # Word's table number, wrapped ones included
+    for child in pkg.body():
+        local = etree.QName(child).localname
+        if local in ("p", "tbl"):
+            seen_items += 1
+            if local == "tbl":
+                seen_tables += 1
+        elif _objrender.is_toc_block(child):
+            toc_before.setdefault(seen_items, []).append("[TOC]")
+        elif detail != "structure" and _flow.inner(child) is not None:
+            mark = "[control]" if local == "sdt" else "[wrapped]"
+            shown = toc_before.setdefault(seen_items, [])
+            for el, _w in _flow.blocks(_flow.inner(child)):
+                if etree.QName(el).localname == "p":
+                    text = _objrender.render_paragraph(
+                        el, pkg, marks=detail == "full", rels=rels).rstrip()
+                    if text.strip():
+                        shown.append(f"{mark} {text}")
+                else:
+                    n_rows, n_cols = _table_dims(el)
+                    shown.append(f"{mark} table {n_rows}x{n_cols} (table_index {seen_tables})")
+                    seen_tables += 1
+                    shown.extend(f"{mark} | " + " | ".join(_pipe_cell(c) for c in row) + " |"
+                                 for row in (_cell_texts(tr) for tr in _flow.rows(el)))
     blocks = 0
     last_para = -1
-    for kind, idx, el in amap["items"]:
+    for position, (kind, idx, el) in enumerate(amap["items"]):
+        if detail != "structure" and toc_before.get(position) and (
+                scope is None or (kind == "paragraph" and start <= idx
+                                  and (end is None or idx < end))):
+            lines.extend(toc_before[position])
         if kind == "paragraph":
             last_para = idx
             if idx < start or (end is not None and idx >= end):
@@ -554,11 +641,10 @@ def get_document_view(
                 )
                 blocks += 1
                 continue
-            text = (
-                _marked_paragraph_text(el)
-                if detail == "full"
-                else _rd.paragraph_text(el)
-            )
+            # objects as placeholders, links as markdown,
+            # and at detail="full" the markers, also inside insertions.
+            text = _objrender.render_paragraph(el, pkg, marks=detail == "full",
+                                               rels=rels)
             prefix = "#" * head["level"] + " " if head else ""
             lines.append(f"[{p_anchor[idx]}] {prefix}{text}".rstrip())
             blocks += 1
@@ -573,6 +659,9 @@ def get_document_view(
             lines.append("")
             lines.extend(_table_lines(el, t_anchor[idx], idx))
             blocks += 1
+
+    if detail != "structure" and toc_before.get(len(amap["items"])) and scope is None:
+        lines.extend(toc_before[len(amap["items"])])
 
     # ----- structure mode with no headings: flat fallback, never emptiness
     if detail == "structure" and blocks == 0:
@@ -608,6 +697,10 @@ def get_document_view(
             lines.append("Notes:")
             lines.extend(notes)
 
+    if scope is None and detail != "structure":
+        guarded = _size_guard(lines, entries, p_anchor, name, mode)
+        if guarded is not None:
+            return guarded
     out = {
         "view": "\n".join(lines),
         "blocks": blocks,
@@ -618,4 +711,11 @@ def get_document_view(
         out["note"] = out_note
     if volatile_count:
         out["volatile_anchors"] = volatile_count
+    # Content Word imports when it opens the file (altChunk): where each is.
+    from .altchunks import NOTE as _ALT_NOTE, find_alt_chunks
+
+    chunks = find_alt_chunks(pkg)
+    if chunks:
+        out["alt_chunks"] = chunks
+        out["alt_chunks_note"] = _ALT_NOTE
     return out

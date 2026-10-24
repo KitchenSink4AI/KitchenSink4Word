@@ -1,23 +1,42 @@
-"""Generate a synthetic test corpus of business-style documents.
+"""Generate the synthetic test corpus: business-style documents built by code.
 
-Any file already present in tests/corpus/ is left alone, so a local
-corpus always wins; CI and contributors get generated documents with the
+The suite reads no other documents. tests/conftest.py builds the whole set
+fresh for every test session, in a new folder of that session's own (removed
+when the run ends), and points every test at it through KS4W_TEST_CORPUS.
+Nothing is read from tests/corpus/ or from any other existing folder, so a
+document placed there is never used. The generated files carry the
 structural properties the tests need (footnote counts, revision counts,
-threading, TOC with cached entries, merged tables, images).
+threading, TOC with cached entries, merged tables, images); every word,
+name and number in them is made up.
 
-Run directly:  python -X utf8 tests/make_corpus.py
-Or automatically via conftest when corpus files are missing.
+Run directly to inspect the documents: python -X utf8 tests/make_corpus.py [EMPTY_DIR]
 """
 
 from __future__ import annotations
 
+import os
 import random
+import shutil
 import struct
 import sys
+import tempfile
 import zlib
 from pathlib import Path
 
-CORPUS = Path(__file__).parent / "corpus"
+#: The environment variable through which tests/conftest.py publishes the
+#: folder that holds this session's generated corpus.
+ENV_VAR = "KS4W_TEST_CORPUS"
+
+
+def corpus_dir() -> Path:
+    """The folder that holds this test session's generated corpus."""
+    value = os.environ.get(ENV_VAR)
+    if not value:
+        raise RuntimeError(
+            f"{ENV_VAR} is not set: tests/conftest.py generates the corpus for each test session"
+        )
+    return Path(value)
+
 
 _WORDS = (
     "the framework extends across cases while compliance rises and the "
@@ -372,23 +391,29 @@ GENERATORS = {
 }
 
 
-def generate_missing(verbose: bool = True) -> list[str]:
-    import tempfile
+def generate_all(target: Path, verbose: bool = False) -> list[str]:
+    """Build every corpus document into TARGET, a new or empty folder.
 
-    CORPUS.mkdir(exist_ok=True)
-    tmp = Path(tempfile.mkdtemp())
+    A folder that already holds anything is refused: the corpus is only ever
+    generated fresh, never mixed with files that were there before."""
+    target = Path(target)
+    target.mkdir(parents=True, exist_ok=True)
+    if any(target.iterdir()):
+        raise RuntimeError(f"{target} is not empty; the corpus is only generated into a fresh folder")
+    scratch = Path(tempfile.mkdtemp(prefix="ks4w-corpus-media-"))
     made = []
-    for name, gen in GENERATORS.items():
-        target = CORPUS / name
-        if target.exists():
-            continue
-        if verbose:
-            print(f"generating synthetic {name} ...")
-        gen(target, tmp)
-        made.append(name)
+    try:
+        for name, gen in GENERATORS.items():
+            if verbose:
+                print(f"generating synthetic {name} ...")
+            gen(target / name, scratch)
+            made.append(name)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
     return made
 
 
 if __name__ == "__main__":
-    made = generate_missing()
-    print(f"generated {len(made)} synthetic corpus file(s): {made or 'none needed'}")
+    out = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(tempfile.mkdtemp(prefix="ks4w-corpus-"))
+    made = generate_all(out, verbose=True)
+    print(f"generated {len(made)} synthetic corpus file(s) in {out}")

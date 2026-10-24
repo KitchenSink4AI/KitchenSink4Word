@@ -1,8 +1,9 @@
-"""v2 surface: equations.
+"""The v2 surface for equations (2.7 slice).
 
 insert_equation (location object for display placement, anchor_text kept for
-inline) and delete_element(type:"equation"). The LaTeX fidelity gates stay
-in tests/unit/test_equations.py (ops layer).
+inline) and delete_element(type:"equation"). The LaTeX fidelity gates stay in
+tests/unit/test_equations.py (ops layer, unchanged). The original v1 test file
+is untouched.
 """
 
 from pathlib import Path
@@ -18,7 +19,7 @@ from word_mcp.ops import equations as eq
 
 pytestmark = pytest.mark.skipif(
     not hasattr(srv, "insert_equation"),
-    reason="v2 surface not registered",
+    reason="v2 surface not yet registered",
 )
 
 M = eq.M_NS
@@ -62,7 +63,7 @@ def test_insert_equation_display_at_location(tmp_path):
 def test_insert_equation_inline_after_anchor(tmp_path):
     f = fresh(tmp_path)
     r = srv.insert_equation(
-        f, r"x^2", display=False, anchor_text="defined as"
+        f, r"x^2", display=False, at_text="defined as"
     )
     assert ok(r)
     tags = m_tags(f)

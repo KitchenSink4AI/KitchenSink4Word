@@ -15,8 +15,8 @@ core/readonly.py and is not repeated here. The other three live here:
 
 * **destructiveHint** -- whether the tool may perform a destructive
   update. ONE rule decides it, and docs/TOOL_ANNOTATIONS.md states the
-  rule alongside a per-tool reason so a reviewer can dispute any single
-  row:
+  rule alongside a per-tool reason so that any single
+  row can be disputed:
 
       false only when every code path either (a) adds new content or a new
       file without replacing anything that was already there, creation
@@ -87,8 +87,6 @@ TITLES: dict[str, str] = {
     "delete_table":               "Delete Table",
     "detect_citation_system":     "Detect Citation System",
     "diagnose_document":          "Diagnose Document",
-    "disable_tools":              "Disable Tools",
-    "enable_tools":               "Enable Tools",
     "export_images":              "Export Images",
     "export_table":               "Export Table",
     "fill_template":              "Fill Template",
@@ -144,6 +142,7 @@ TITLES: dict[str, str] = {
     "prepare_for_submission":     "Prepare for Submission",
     "redact_text":                "Redact Text",
     "resolve_revisions":          "Resolve Revisions",
+    "retrack_changes":            "Retrack Changes",
     "search_and_replace":         "Search and Replace",
     "search_zotero_library":      "Search Zotero Library",
     "set_bibliography_style":     "Set Bibliography Style",
@@ -162,11 +161,14 @@ TITLES: dict[str, str] = {
     "set_section_properties":     "Set Section Properties",
     "set_table_properties":       "Set Table Properties",
     "set_textbox_text":           "Set Textbox Text",
+    "set_track_changes":          "Set Track Changes",
     "set_watermark":              "Set Watermark",
     "setup_chapter_headers":      "Setup Chapter Headers",
     "sort_table":                 "Sort Table",
     "split_document":             "Split Document",
     "structured_diff":            "Structured Diff",
+    "update_notices":             "Update Notices",
+    "update_now":                 "Update Now",
     "validate":                   "Validate Document",
     "word_count":                 "Word Count",
 }
@@ -187,14 +189,15 @@ DESTRUCTIVE: frozenset[str] = frozenset({
     "format_cells", "format_text", "import_table", "manage_backups",
     "manage_comment", "manage_note", "manage_source",
     "modify_table_structure", "move_section", "prepare_for_submission",
-    "redact_text", "resolve_revisions", "search_and_replace",
+    "redact_text", "resolve_revisions", "retrack_changes", "search_and_replace",
     "set_bibliography_style", "set_cells", "set_chart_data",
     "set_content_control", "set_document_properties",
     "set_document_protection", "set_form_fields", "set_header_footer",
     "set_image", "set_list_numbering", "set_page_numbers",
     "set_paragraph_format", "set_paragraph_text",
     "set_section_properties", "set_table_properties",
-    "set_textbox_text", "set_watermark", "setup_chapter_headers",
+    "set_textbox_text", "set_track_changes", "set_watermark",
+    "setup_chapter_headers",
     "sort_table"
 })
 
@@ -205,7 +208,7 @@ NON_DESTRUCTIVE: frozenset[str] = frozenset({
     "com_import_pdf", "com_proofing_errors",
     "com_readability_statistics", "com_validate_opens_clean",
     "copy_document", "copy_table", "create_document", "create_table",
-    "disable_tools", "enable_tools", "export_images", "export_table",
+    "export_images", "export_table",
     "get_document_view", "insert_bookmark", "insert_break",
     "insert_caption", "insert_chart", "insert_citation",
     "insert_content_control", "insert_cross_reference",
@@ -214,19 +217,21 @@ NON_DESTRUCTIVE: frozenset[str] = frozenset({
     "insert_paragraphs", "insert_reference_list",
     "insert_zotero_citation", "live_insert_at_cursor", "live_repair",
     "live_scroll_to", "live_set_track_changes", "mail_merge",
-    "mark_index_entry", "search_zotero_library", "split_document"
+    "mark_index_entry", "search_zotero_library", "split_document",
+    "update_notices", "update_now",
 })
 
 #: idempotentHint: true. Repeating the identical call lands the same
 #: state. Anything absent here is left UNSET rather than guessed.
 IDEMPOTENT: frozenset[str] = frozenset({
-    "disable_tools", "enable_tools", "set_bibliography_style",
+    "set_bibliography_style",
     "set_cells", "set_chart_data", "set_content_control",
     "set_document_properties", "set_document_protection",
     "set_form_fields", "set_header_footer", "set_image",
     "set_list_numbering", "set_page_numbers", "set_paragraph_format",
     "set_paragraph_text", "set_section_properties",
-    "set_table_properties", "set_textbox_text", "set_watermark"
+    "set_table_properties", "set_textbox_text", "set_track_changes",
+    "set_watermark"
 })
 
 

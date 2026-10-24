@@ -21,7 +21,7 @@ range refuses with RANGE_OUT_OF_BOUNDS.
 
 Design rules implemented here:
 
-- Ambiguity is a loud refusal (Section 6.2). A text selector matching more
+- Ambiguity is a loud refusal. A text selector matching more
   than one place without an ``occurrence`` raises AmbiguousTarget carrying a
   ``matches`` list (paragraph index, outline path where derivable, context
   snippet); envelope.refusal surfaces it as error["matches"]. No caller in
@@ -36,7 +36,7 @@ Design rules implemented here:
   counts MATCHING HEADINGS in document order; prose never resolves.
 - search matches PLAIN text: XML entities are matched as their literal
   characters (Bug 11), and the not-found message hints at entity confusion,
-  curly/straight quote mismatches, and cheap near-misses.
+  curly/straight quote mismatches (the L6 lesson), and cheap near-misses.
 - paragraph index 0 addresses the default empty paragraph of a fresh
   document (the WS0 fix). Resolution NEVER mutates the package; ops-side
   consumers materialize the implicit paragraph when they act on it.
@@ -78,7 +78,7 @@ POSITIONS = ("before", "after", "replace", "start", "end")
 DEFAULT_POSITION = "after"
 
 #: One worked form per selector, in SELECTORS order. The advertised schema
-#: for ``location`` is types-only (core/schemas.py explains the
+#: for ``location`` is types-only by design (core/schemas.py explains the
 #: measured reason: enumerating the grammar on all eighteen parameters that
 #: take one is billed to every session, most of which never need it), so
 #: the grammar has to be taught at the moment a caller gets it wrong. These
@@ -101,7 +101,7 @@ def vocabulary() -> str:
     """The whole location grammar in one sentence, appended to the refusals
     a caller hits when the shape is wrong.
 
-    A real session once spent a call learning that ``{"search":
+    A field test spent a call learning that ``{"search":
     "some text"}`` has to be ``{"search": {"text": ...}}``; the refusal it
     got named the search form and nothing else, so the next unknown
     selector would have cost another call. One failed call now teaches the
@@ -575,6 +575,35 @@ def _resolve_bookmark(pkg: DocxPackage, value: Any, position: str) -> ResolvedLo
     )
 
 
+def _found_in_a_wrapper(pkg: DocxPackage, rd, holds) -> str | None:
+    """When the search text is only in a paragraph a location cannot address
+    (inside a block-level content control, custom XML markup or an
+    alternate-content branch: get_text lists it with no index), the
+    sentence that says where it is and what reaches it; else None. holds:
+    whether a paragraph's text holds the search text."""
+    for kind, _idx, el, wrapper in rd.flow_items(pkg):
+        if kind != "paragraph" or wrapper is None or not holds(rd.paragraph_text(el)):
+            continue
+        if wrapper == "content_control":
+            holder = next((a for a in el.iterancestors(qn("w:sdt"))), None)
+            pr = holder.find(qn("w:sdtPr")) if holder is not None else None
+            name = next((x.get(qn("w:val")) for x in ((pr.find(qn("w:alias")), pr.find(qn("w:tag")))
+                                                       if pr is not None else ())
+                         if x is not None and x.get(qn("w:val"))), None)
+            where = ("inside the block-level content control %r" % name if name
+                     else "inside a block-level content control")
+            reach = ("search_and_replace edits it there, and word_media set_content_control sets the "
+                     "whole control")
+        else:
+            where = "inside %s" % ("custom XML markup" if wrapper == "custom_xml" else
+                                   "an alternate-content block")
+            reach = "search_and_replace edits it there"
+        return (f"the search text is {where}, whose paragraphs have no index in the saved file "
+                f"(get_text of the closed file lists them without one), so a location cannot point "
+                f"at it; {reach}")
+    return None
+
+
 def _resolve_search(pkg: DocxPackage, value: Any, position: str) -> ResolvedLocation:
     spec = _spec_dict(
         value,
@@ -619,6 +648,9 @@ def _resolve_search(pkg: DocxPackage, value: Any, position: str) -> ResolvedLoca
 
     if not hits:
         parts = [f"search text not found: {query!r}"]
+        wrapped = _found_in_a_wrapper(pkg, rd, lambda text: bool(_spans(text, query)))
+        if wrapped:
+            parts = [wrapped]
         ent = _entity_hint(query)
         if ent:
             parts.append(ent)
@@ -684,7 +716,7 @@ def _resolve_search(pkg: DocxPackage, value: Any, position: str) -> ResolvedLoca
 
 
 def _resolve_anchor(pkg: DocxPackage, value: Any, position: str) -> ResolvedLocation:
-    """The Section 9.4 integration point: anything the view can see, every
+    """The integration point: anything the view can see, every
     positional tool can address. Resolution recomputes the anchor map from
     current package content (ops/view.py has the scheme); a stale anchor
     raises StaleAnchor (closed code STALE_ANCHOR) with the re-view hint."""
@@ -754,7 +786,7 @@ def _resolve_cursor(
 
 def is_range_spec(obj: Any) -> bool:
     """True when obj looks like a {start, end} range rather than a single
-    location object (used by the tool wrappers on dual-shape parameters)."""
+    location object (used by the wrappers on dual-shape parameters)."""
     return (
         isinstance(obj, dict)
         and ("start" in obj or "end" in obj)
@@ -789,6 +821,14 @@ def resolve_location(
         )
     unknown = sorted(set(location) - set(SELECTORS) - {"position"})
     if unknown:
+        if "header" in location or "footer" in location:
+            # only the inserters take a header/footer location; every
+            # other op reaches this resolver with the key still in place.
+            raise WordMcpError(
+                "this op works on the document body; a header or footer "
+                "location is taken by insert_paragraphs, insert_image and "
+                "create_table (set_header_footer sets a header's text)"
+            )
         if "start" in location or "end" in location:
             raise WordMcpError(
                 "this looks like a {start, end} range, not a single "

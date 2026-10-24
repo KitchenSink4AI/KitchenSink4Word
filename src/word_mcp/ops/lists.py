@@ -554,6 +554,14 @@ def _write_level(lvl, spec: dict) -> list[str]:
             _set_simple(lvl, "w:lvlRestart", int(value))
         changed.append("restart_after_level")
     if "indent_pt" in spec or "hanging_pt" in spec:
+        from .text import PAGE_PT_MAX, as_points
+
+        # Text such as "36" or "36pt" is read as points; the hanging indent
+        # is a distance, so it is never negative.
+        indent = (as_points("indent_pt", spec["indent_pt"], -PAGE_PT_MAX, PAGE_PT_MAX)
+                  if "indent_pt" in spec else None)
+        hanging = (as_points("hanging_pt", spec["hanging_pt"], 0, PAGE_PT_MAX)
+                   if "hanging_pt" in spec else None)
         ppr = lvl.find(qn("w:pPr"))
         if ppr is None:
             ppr = etree.Element(qn("w:pPr"))
@@ -561,11 +569,11 @@ def _write_level(lvl, spec: dict) -> list[str]:
         ind = ppr.find(qn("w:ind"))
         if ind is None:
             ind = etree.SubElement(ppr, qn("w:ind"))
-        if "indent_pt" in spec:
-            ind.set(qn("w:left"), str(int(float(spec["indent_pt"]) * 20)))
+        if indent is not None:
+            ind.set(qn("w:left"), str(int(indent * 20)))
             changed.append("indent_pt")
-        if "hanging_pt" in spec:
-            ind.set(qn("w:hanging"), str(int(float(spec["hanging_pt"]) * 20)))
+        if hanging is not None:
+            ind.set(qn("w:hanging"), str(int(hanging * 20)))
             changed.append("hanging_pt")
     if "font" in spec:
         rpr = lvl.find(qn("w:rPr"))
@@ -806,21 +814,26 @@ def _continue_numbering(
     }
 
 
-def _ensure_list_style(pkg: DocxPackage) -> None:
+def _ensure_list_style(pkg: DocxPackage) -> str:
+    """The document's List Paragraph style ID (a localized file names it
+    otherwise), defined first when it has none."""
+    from .styleident import own_or_new, style_id
+
+    sid, defined = own_or_new(pkg, "list_paragraph")
+    if defined:
+        return sid
     root = pkg.root("word/styles.xml")
-    have = {s.get(qn("w:styleId")) for s in root.findall(qn("w:style"))}
-    if "ListParagraph" in have:
-        return
     s = etree.SubElement(root, qn("w:style"))
     s.set(qn("w:type"), "paragraph")
-    s.set(qn("w:styleId"), "ListParagraph")
+    s.set(qn("w:styleId"), sid)
     etree.SubElement(s, qn("w:name")).set(qn("w:val"), "List Paragraph")
-    etree.SubElement(s, qn("w:basedOn")).set(qn("w:val"), "Normal")
+    etree.SubElement(s, qn("w:basedOn")).set(qn("w:val"), style_id(pkg, "normal"))
     ppr = etree.SubElement(s, qn("w:pPr"))
     ind = etree.SubElement(ppr, qn("w:ind"))
     ind.set(qn("w:left"), "720")
     cs = etree.SubElement(ppr, qn("w:contextualSpacing"))
     pkg.mark_dirty("word/styles.xml")
+    return sid
 
 
 def add_list(
@@ -908,7 +921,7 @@ def build_list_paragraphs(
     share one construction path. Mutates numbering/styles parts only; the
     caller splices the paragraphs and calls mark_dirty()."""
     _ensure_numbering_part(pkg)
-    _ensure_list_style(pkg)
+    list_style = _ensure_list_style(pkg)
     if continue_from is not None:
         if _num_element(pkg, continue_from) is None:
             raise TargetNotFound(
@@ -936,7 +949,7 @@ def build_list_paragraphs(
         p = etree.Element(qn("w:p"))
         ppr = etree.SubElement(p, qn("w:pPr"))
         pstyle = etree.SubElement(ppr, qn("w:pStyle"))
-        pstyle.set(qn("w:val"), "ListParagraph")
+        pstyle.set(qn("w:val"), list_style)
         numpr = etree.SubElement(ppr, qn("w:numPr"))
         ilvl = etree.SubElement(numpr, qn("w:ilvl"))
         ilvl.set(qn("w:val"), str(level))

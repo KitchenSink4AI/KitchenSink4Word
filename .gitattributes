@@ -2,3 +2,9 @@
 # GitHub's license detection identifies it. Never convert it on checkout or on
 # commit: a CRLF copy is no longer byte-exact.
 LICENSE -text
+
+# The license adapters under packages/ are shared source. Pinning them to LF keeps a
+# Windows checkout (core.autocrlf=true), the archive and the object store in
+# agreement, so the built wheels are byte-identical across products.
+packages/kitchensink4-license-business/** text eol=lf
+packages/kitchensink4-license-community/** text eol=lf

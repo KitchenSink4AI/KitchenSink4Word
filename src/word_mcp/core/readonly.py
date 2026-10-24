@@ -52,8 +52,8 @@ MUTATING: frozenset[str] = frozenset({
     "convert_citation_style", "convert_notes", "copy_document",
     "copy_table", "create_document", "create_table",
     "deanonymize_document", "define_style", "delete_element",
-    "delete_paragraphs", "delete_table", "disable_tools",
-    "enable_tools", "export_images", "export_table", "fill_template",
+    "delete_paragraphs", "delete_table", 
+    "export_images", "export_table", "fill_template",
     "fix_accessibility", "format_cells", "format_text",
     "get_document_view", "import_table", "insert_bookmark",
     "insert_break", "insert_caption", "insert_chart", "insert_citation",
@@ -65,7 +65,7 @@ MUTATING: frozenset[str] = frozenset({
     "live_scroll_to", "live_set_track_changes", "mail_merge",
     "manage_backups", "manage_comment", "manage_note", "manage_source",
     "mark_index_entry", "modify_table_structure", "move_section",
-    "prepare_for_submission", "redact_text", "resolve_revisions",
+    "prepare_for_submission", "redact_text", "resolve_revisions", "retrack_changes",
     "search_and_replace", "search_zotero_library",
     "set_bibliography_style", "set_cells", "set_chart_data",
     "set_content_control", "set_document_properties",
@@ -73,8 +73,9 @@ MUTATING: frozenset[str] = frozenset({
     "set_image", "set_list_numbering", "set_page_numbers",
     "set_paragraph_format",
     "set_paragraph_text", "set_section_properties",
-    "set_table_properties", "set_textbox_text", "set_watermark",
-    "setup_chapter_headers", "sort_table", "split_document",
+    "set_table_properties", "set_textbox_text", "set_track_changes",
+    "set_watermark", "setup_chapter_headers", "sort_table",
+    "split_document", "update_notices", "update_now",
 })
 
 

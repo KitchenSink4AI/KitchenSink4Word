@@ -1,7 +1,7 @@
 """Workflow guidance: recommended tool sequences for common multi-step tasks.
 
-With 110 tools, discoverability is a real problem for both agents and
-integrators (API review, item 7). This module holds the curated sequences as
+With over a hundred operations, discoverability is a real problem for both agents and
+integrators. This module holds the curated sequences as
 plain data; get_workflows serves them. Every tool named in a step MUST be a
 registered tool on the server (tests assert this against the live registry),
 so a workflow can never point at a tool that does not exist.
@@ -219,7 +219,7 @@ WORKFLOWS: dict[str, dict] = {
             "PREVIEW recipe using shipped tools only: collaborate through "
             "Word comments on an open document; poll for comments "
             "addressed to the AI, fix as tracked changes, reply/resolve "
-            "after saving. Live in-thread reply/resolve arrives in v2.1."
+            "after saving (manage_comment works on the saved file)."
         ),
         "steps": [
             {"tool": "get_comments",
@@ -231,16 +231,18 @@ WORKFLOWS: dict[str, dict] = {
                     "before acting"},
             {"tool": "search_and_replace",
              "why": "make the requested fix as a TRACKED change "
-                    "(track=true, author='AI name') so the human keeps "
-                    "accept/reject control; set_paragraph_text and "
-                    "insert_paragraphs work the same way"},
+                    "(track=true, author='assistant' to sign as 'AI Assistant "
+                    "via KS4Word', or no author for the user's own name) so "
+                    "the human keeps accept/reject control; "
+                    "set_paragraph_text and insert_paragraphs work the same "
+                    "way"},
             {"tool": "com_save_document",
              "why": "persist the tracked edits; comment management below "
                     "is file-mode and reads the saved state"},
             {"tool": "manage_comment",
              "why": "reply to the comment describing what was done, then "
-                    "action='resolve' it (file mode; v2.1 adds live "
-                    "in-thread reply/resolve)"},
+                    "action='resolve' it (file mode: the document must be "
+                    "saved and closed in Word)"},
         ],
         "notes": [
             "Etiquette: act ONLY on comments addressed to the AI; leave "
@@ -251,8 +253,7 @@ WORKFLOWS: dict[str, dict] = {
             "never a guessed edit.",
             "manage_comment needs the file saved (and briefly closed if "
             "Word holds the lock: com_save_document close=true, then the "
-            "user reopens); this friction is what v2.1's live comment "
-            "route removes.",
+            "user reopens).",
         ],
     },
     "migrate-from-v1": {
@@ -263,7 +264,7 @@ WORKFLOWS: dict[str, dict] = {
         ),
         "steps": [],
         "notes": [
-            "word_mcp/data/v1_to_v2.json (shipped in the package) "
+            "migration/v1_to_v2.json (shipped in the repo and the package) "
             "has one entry per v1.6 tool: 'to' names the v2 tool, 'inject' "
             "gives literal v2 params reproducing the v1 behavior, 'params' "
             "maps old param names to new paths (dot notation into nested "
@@ -282,6 +283,31 @@ WORKFLOWS: dict[str, dict] = {
             "paragraphs AND tables; location.paragraph counts paragraphs "
             "only).",
         ],
+    },
+    "migrate-from-v2": {
+        "summary": (
+            "Translate 2.x calls (one tool per operation) to 3.0 (ten tools, "
+            "each taking {op, args}); map lists every released 2.2.1 tool."
+        ),
+        "steps": [],
+        "notes": [
+            "Every 2.x tool is now an op: call its 3.0 tool with "
+            "{\"op\": <the 2.x tool name>, \"args\": <the same arguments>}. "
+            "map gives the tool for each name and any argument that changed.",
+            "Every op is available from the start: the two 2.x tools that "
+            "switched groups of tools on and off are gone (the map rows with "
+            "no op).",
+            "get_document_view with stamp_anchors=true is now word_edit "
+            "stamp_anchors; word_read get_document_view only reads.",
+            "Values are snake_case: set_document_protection takes read_only "
+            "and tracked_changes; list formats are lower_letter, upper_roman "
+            "and so on. The old spellings still work.",
+            "Arguments that held search text no longer say anchor: "
+            "anchor_text is at_text and after_anchor is after_text (the old "
+            "names still work); anchor means a get_document_view paragraph "
+            "id everywhere.",
+        ],
+        "generated_map": True,
     },
     "bulk-edit": {
         "summary": (
@@ -404,7 +430,7 @@ WORKFLOWS: dict[str, dict] = {
             "level 3, centered alone level 1 with low confidence. Numbered "
             "captions are excluded.",
             "outline_level changes structure only; the text keeps the "
-            "formatting it already has.",
+            "formatting the author gave it.",
             "com_refresh_fields updates each TablesOfContents and "
             "TablesOfFigures member in turn: the collection has no Update "
             "method under late binding.",
@@ -450,42 +476,31 @@ WORKFLOWS: dict[str, dict] = {
 }
 
 
-def _pack_of(tool_name: str) -> str | None:
-    """The owning pack for a non-lite tool, from the live registry
-    (discoverability rule 4: recipes name the packs their steps need)."""
-    from .. import packs
+def _step(step: dict) -> dict:
+    """A recipe step on the family surface: the recipe data names the op
+    (its old tool name); the served step names the tool that holds it and
+    the op, so a caller can make the call exactly as written."""
+    from ..surface.groups import OP_GROUP
 
-    pack = packs.pack_of(tool_name)
-    return None if pack in (None, "lite") else pack
-
-
-def _packs_required(wf: dict) -> list[str]:
-    return sorted({
-        p for step in wf["steps"]
-        if (p := _pack_of(step["tool"])) is not None
-    })
+    op = step["tool"]
+    out = {"tool": OP_GROUP.get(op), "op": op}
+    out.update({k: v for k, v in step.items() if k != "tool"})
+    return out
 
 
 def get_workflows(task: str | None = None) -> dict:
     """No task: list available tasks with summaries. With a task: the
-    recommended tool sequence, one why-line per step, plus notes. Steps
-    whose tool lives in an optional pack carry that pack's name, and
-    packs_required lists every pack the workflow needs enabled."""
-    from .. import packs as _packs
-
+    recommended sequence, one why-line per step, plus notes. Each step names
+    the tool and the op to call."""
     if task is None:
         return {
             "tasks": [
-                {
-                    "task": name,
-                    "summary": wf["summary"],
-                    "packs_required": _packs_required(wf),
-                }
+                {"task": name, "summary": wf["summary"]}
                 for name, wf in WORKFLOWS.items()
             ],
             "note": (
                 "call again with task='<name>' for the step-by-step "
-                "sequence. " + _packs.WORKER_PACK_SENTENCE
+                "sequence."
             ),
         }
     wf = WORKFLOWS.get(task)
@@ -493,19 +508,40 @@ def get_workflows(task: str | None = None) -> dict:
         raise WordMcpError(
             f"unknown task {task!r}; available tasks: {sorted(WORKFLOWS)}"
         )
-    steps = []
-    for step in wf["steps"]:
-        out = dict(step)
-        pack = _pack_of(step["tool"])
-        if pack is not None:
-            out["pack"] = pack
-        steps.append(out)
-    required = _packs_required(wf)
-    result = {"task": task, **wf, "steps": steps}
-    result["packs_required"] = required
-    if required:
-        result["note"] = (
-            f"steps tagged with a pack need enable_tools(packs="
-            f"{required}) first; the rest run from the lite core"
-        )
-    return result
+    out = {"task": task, **{k: v for k, v in wf.items() if k != "generated_map"},
+           "steps": [_step(step) for step in wf["steps"]]}
+    if wf.get("generated_map"):
+        out["map"] = migration_map_v2()
+    return out
+
+
+#: Released tool names with no 3.0 op.
+REMOVED_IN_V3 = ("enable_tools", "disable_tools")
+
+
+def migration_map_v2() -> list[dict]:
+    """The 2.x -> 3.0 map, generated from the live registry and the
+    surface's own rename tables, so it cannot drift from what the server
+    accepts (scripts/generate_surface_map.py writes the same facts to
+    migration/v2_to_v3.json; a test checks both against the released 2.2.1
+    tool list)."""
+    from .. import registry
+    from ..surface import normalize
+    from ..surface.groups import OP_GROUP
+
+    rows: list[dict] = []
+    for op in sorted(registry.public_ops()):
+        if op == "stamp_anchors":
+            continue  # new in 3.0: the writing half of get_document_view (row below)
+        row: dict = {"old": op, "tool": OP_GROUP.get(op), "op": op}
+        changed = dict(normalize.RENAMED_ARGS.get(op, {}))
+        for (vop, arg), values in normalize.VALUE_RENAMES.items():
+            if vop == op:
+                changed.update({f"{arg}={a}": f"{arg}={b}" for a, b in values.items()})
+        if changed:
+            row["changed"] = changed
+        rows.append(row)
+    rows.append({"old": "get_document_view (stamp_anchors=true)", "tool": OP_GROUP.get(
+        "stamp_anchors"), "op": "stamp_anchors"})
+    rows += [{"old": name, "tool": None, "op": None} for name in REMOVED_IN_V3]
+    return rows

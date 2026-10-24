@@ -1,14 +1,14 @@
 """Read layer verified against python-docx as independent oracle."""
 
-from pathlib import Path
 
 import pytest
 from docx import Document
 
 from word_mcp.core.package import DocxPackage, qn
 from word_mcp.ops import read
+from make_corpus import corpus_dir
 
-CORPUS = Path(__file__).resolve().parents[1] / "corpus"
+CORPUS = corpus_dir()  # this session's synthetic corpus (tests/make_corpus.py)
 CORPUS_DOCS = sorted(CORPUS.glob("*.docx"))
 IDS = [p.name for p in CORPUS_DOCS]
 

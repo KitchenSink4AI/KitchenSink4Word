@@ -1,4 +1,7 @@
-"""Live-specific tools: cursor insert, scroll-to, track toggle, live_repair."""
+"""Live-specific tools (v2.0 L3): cursor insert, scroll-to, track toggle.
+
+The live repair op is live_repair. Imports come from test_live_core.
+"""
 
 import pytest
 

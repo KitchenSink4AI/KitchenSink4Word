@@ -279,14 +279,21 @@ def _set_legacy_display(field: dict, text: str) -> None:
 _CONTENT_KINDS = ("r", "hyperlink", "ins", "sdt", "fldSimple", "bookmarkStart", "bookmarkEnd")
 
 
+#: The prompt an empty content control shows (Word's own wording).
+PLACEHOLDER_PROMPT = "Click or tap here to enter text."
+
+
 def _set_sdt_content(sdt: etree._Element, text: str) -> None:
     pr = sdt.find(qn("w:sdtPr"))
+    showing = False
     if pr is not None:
         ph = pr.find(qn("w:showingPlcHdr"))
         if ph is not None:
             pr.remove(ph)
+            showing = True
     content = sdt.find(qn("w:sdtContent"))
-    ref_run = next(content.iter(qn("w:r")), None)
+    # The gray prompt's formatting is not the field's.
+    ref_run = None if showing else next(content.iter(qn("w:r")), None)
     run = _new_text_run(ref_run, text)
     paragraphs = content.findall(qn("w:p"))
     if paragraphs:
@@ -300,7 +307,7 @@ def _set_sdt_content(sdt: etree._Element, text: str) -> None:
     else:
         if content.find(qn("w:tbl")) is not None:
             raise UnsupportedStructure(
-                "content control holds a table; fill_form_fields cannot "
+                "content control holds a table; set_form_fields cannot "
                 "replace it with text"
             )
         for child in list(content):
@@ -328,14 +335,139 @@ def _set_sdt_checkbox(sdt: etree._Element, value: bool) -> None:
     _set_sdt_content(sdt, glyph)
 
 
-def _iso_full_date(text: str) -> str | None:
+_ISO_DATE = re.compile(
+    r"(\d{4}-\d{2}-\d{2})(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?")
+
+
+def _iso_full_date(text: str, date_format: str | None = None) -> str | None:
+    """The stored date (w:fullDate) for a date control's text: a whole ISO
+    date (YYYY-MM-DD, a time after it allowed), or the text written in the
+    control's own w:dateFormat when that format has only numeric day, month
+    and year fields (dd/MM/yyyy, M.d.yy...). None for anything else: text
+    with more after the date is not a date."""
     import datetime
 
+    text = (text or "").strip()
+    m = _ISO_DATE.fullmatch(text)
+    day = None
+    if m:
+        try:
+            day = datetime.date.fromisoformat(m.group(1))
+        except ValueError:
+            day = None
+    elif date_format:
+        day = _date_in_format(text, date_format)
+    return day.strftime("%Y-%m-%dT00:00:00Z") if day is not None else None
+
+
+def _date_in_format(text: str, fmt: str):
+    """``text`` read with a Word date format of numeric fields only, or None."""
+    import datetime
+
+    pattern, fields, i = "", [], 0
+    while i < len(fmt):
+        c = fmt[i]
+        if c == "'":  # a quoted literal
+            j = fmt.find("'", i + 1)
+            j = len(fmt) if j < 0 else j
+            pattern += re.escape(fmt[i + 1:j])
+            i = j + 1
+            continue
+        if c in "dMy":
+            j = i
+            while j < len(fmt) and fmt[j] == c:
+                j += 1
+            run = j - i
+            if c == "d" and run <= 2:
+                pattern, fields = pattern + r"(\d{1,2})", fields + ["d"]
+            elif c == "M" and run <= 2:
+                pattern, fields = pattern + r"(\d{1,2})", fields + ["M"]
+            elif c == "y" and run in (2, 4):
+                pattern, fields = pattern + (r"(\d{4})" if run == 4 else r"(\d{2})"), fields + [f"y{run}"]
+            else:
+                return None  # a day or month name, which this reader does not parse
+            i = j
+            continue
+        if c.isalpha():
+            return None  # hours, minutes, AM/PM and the like
+        pattern += re.escape(c)
+        i += 1
+    m = re.fullmatch(pattern, text)
+    if m is None or sorted(f[0] for f in fields) != ["M", "d", "y"]:
+        return None
+    got = dict(zip(fields, m.groups()))
+    year = int(got.get("y4") or 0) or 2000 + int(got.get("y2"))
     try:
-        d = datetime.date.fromisoformat(text[:10])
+        return datetime.date(year, int(got["M"]), int(got["d"]))
     except ValueError:
         return None
-    return d.strftime("%Y-%m-%dT00:00:00Z")
+
+
+def _write_date(sdt: etree._Element, label: str, text: str) -> str | None:
+    """Keep a date control's stored date in step with the text it now shows:
+    the date when the text is one, else no stored date. Returns a note for
+    the answer when the text is not a date."""
+    date_el = sdt.find(f"{qn('w:sdtPr')}/{qn('w:date')}")
+    if date_el is None:
+        return None
+    fmt_el = date_el.find(qn("w:dateFormat"))
+    fmt = fmt_el.get(qn("w:val")) if fmt_el is not None else None
+    full = _iso_full_date(text, fmt)
+    if full is not None:
+        date_el.set(qn("w:fullDate"), full)
+        return None
+    date_el.attrib.pop(qn("w:fullDate"), None)
+    if not text.strip():
+        return None
+    return (f"Date control {label!r} shows {text!r}, which is not a date in YYYY-MM-DD form"
+            + (f" or in the control's own format ({fmt})" if fmt else "")
+            + ", so it now stores no date (Word's date picker starts empty).")
+
+
+def _dropdown_item(label: str, text: str, items: list[dict], options: list) -> dict:
+    """The one dropdown item ``text`` names, by its display text or its
+    value. A text that names two items (one's display text and another's
+    value, or two items shown alike) is refused: list order would decide."""
+    hits = [i for i in items if text in (i["display"], i["value"])]
+    if not hits:
+        raise WordMcpError(
+            f"{text!r} is not an option of dropdown {label!r} "
+            f"(options: {options}); nothing was changed"
+        )
+    if len(hits) > 1:
+        named = ", ".join(f"{h['display']!r} (value {h['value']!r})" for h in hits)
+        raise AmbiguousTarget(
+            f"{text!r} names {len(hits)} items of dropdown {label!r}: {named}; give the "
+            "value of the one you mean; nothing was changed")
+    return hits[0]
+
+
+def _write_dropdown(sdt: etree._Element, item: dict) -> str:
+    """Show the item and name it in the list's w:lastValue, which Word reads
+    as the selected item."""
+    shown = item["display"] or item["value"]
+    _set_sdt_content(sdt, shown)
+    dd = sdt.find(f"{qn('w:sdtPr')}/{qn('w:dropDownList')}")
+    if dd is not None:
+        dd.set(qn("w:lastValue"), item["value"])
+    return shown
+
+
+def _one_bound_value(matches: list[dict]) -> bool:
+    """Whether every match is a content control bound to the same value
+    (the same data store and path), so they always show the same thing:
+    Word fills them all from that one value."""
+    from ..core import boundstore
+
+    keys = set()
+    for e in matches:
+        if not e["kind"].startswith("sdt_"):
+            return False
+        found = boundstore.binding(e["_sdt"])
+        if found is None:
+            return False
+        keys.add(found[:2])
+    return len(keys) == 1
 
 
 def fill_form_fields(pkg: DocxPackage, values: dict, *, missing: str = "error") -> dict:
@@ -344,7 +476,11 @@ def fill_form_fields(pkg: DocxPackage, values: dict, *, missing: str = "error") 
     default), checkboxes take booleans, dropdowns refuse values not in their
     options. missing: 'error' refuses (changing nothing) if a key matches no
     field; 'skip' ignores such keys and reports them. Duplicate field names
-    are refused with their locations."""
+    are refused with their locations, except content controls bound to one
+    value (a cover page's Author and a body line's), which show the same
+    value and are set together. A content control bound to the
+    document's data has the value written there too (bound_data_updated
+    names them), as set_content_control_value does."""
     if missing not in ("error", "skip"):
         raise WordMcpError(
             "missing must be 'error' or 'skip' (a form key either matches a "
@@ -355,12 +491,13 @@ def fill_form_fields(pkg: DocxPackage, values: dict, *, missing: str = "error") 
     # -------- validation pass: everything checked before anything changes.
     plan: list[tuple[dict, object]] = []
     unknown: list[str] = []
+    author_note = None
     for key, value in values.items():
         matches = [e for e in entries if key in _match_keys(e)]
         if not matches:
             unknown.append(key)
             continue
-        if len(matches) > 1:
+        if len(matches) > 1 and not _one_bound_value(matches):
             locs = [
                 {"kind": e["kind"], "context": e["context"]} for e in matches
             ]
@@ -368,8 +505,18 @@ def fill_form_fields(pkg: DocxPackage, values: dict, *, missing: str = "error") 
                 f"{len(matches)} form fields match {key!r}: {locs}; give the "
                 "fields unique names/tags, then retry; nothing was changed"
             )
+        # several controls bound to one value (a cover page's Author and a
+        # body line's) are one field: writing the first writes the value,
+        # and _write_bound_data refreshes the others, as Word shows them
         entry = matches[0]
         kind = entry["kind"]
+        if kind.startswith("sdt_"):
+            lock = _sdt_lock(entry["_sdt"].find(qn("w:sdtPr")))
+            if lock["content_locked"]:
+                raise WordMcpError(
+                    f"content control {key!r} is locked (w:lock={lock['lock']}); Word "
+                    "forbids editing its contents. Remove the lock in Word (Developer > "
+                    "Properties) first; nothing was changed")
         if kind in ("legacy_checkbox", "sdt_checkbox"):
             plan.append((entry, _as_bool(key, value)))
         elif kind == "legacy_dropdown":
@@ -382,20 +529,7 @@ def fill_form_fields(pkg: DocxPackage, values: dict, *, missing: str = "error") 
             plan.append((entry, text))
         elif kind == "sdt_dropdown":
             text = _check_text(key, value)
-            item = next(
-                (
-                    i
-                    for i in entry["_items"]
-                    if text in (i["display"], i["value"])
-                ),
-                None,
-            )
-            if item is None:
-                raise WordMcpError(
-                    f"{text!r} is not an option of dropdown {key!r} "
-                    f"(options: {entry['options']}); nothing was changed"
-                )
-            plan.append((entry, item["display"] or item["value"]))
+            plan.append((entry, _dropdown_item(key, text, entry["_items"], entry["options"])))
         elif kind in ("legacy_text", "sdt_text", "sdt_richtext", "sdt_combo", "sdt_date"):
             text = _check_text(key, value)
             if kind == "legacy_text" and entry["_legacy"]["separate_run"] is None:
@@ -403,20 +537,25 @@ def fill_form_fields(pkg: DocxPackage, values: dict, *, missing: str = "error") 
                     f"legacy text field {key!r} has no result section "
                     "(malformed field); nothing was changed"
                 )
+            if kind.startswith("sdt_"):
+                text, note = _author_text(entry["_sdt"], text)
+                author_note = note or author_note
             plan.append((entry, text))
         else:
             raise WordMcpError(
-                f"field {key!r} has kind {kind!r} which fill_form_fields "
+                f"field {key!r} has kind {kind!r} which set_form_fields "
                 "does not support; nothing was changed"
             )
     if unknown and missing == "error":
         raise WordMcpError(
             f"no form field matches {sorted(unknown)}; nothing was changed. "
-            "Check list_form_fields for names/tags or call with missing='skip'"
+            "Check list_elements type='form_fields' for names/tags or call with missing='skip'"
         )
 
     # -------- apply pass.
     filled: dict[str, str] = {}
+    notes: list[str] = []
+    bound: list[str] = []
     for entry, value in plan:
         kind = entry["kind"]
         if kind == "legacy_text":
@@ -451,22 +590,33 @@ def fill_form_fields(pkg: DocxPackage, values: dict, *, missing: str = "error") 
                 _set_legacy_display(field, value)
         elif kind == "sdt_checkbox":
             _set_sdt_checkbox(entry["_sdt"], value)
-        else:  # sdt_text / sdt_richtext / sdt_dropdown / sdt_combo / sdt_date
+        elif kind == "sdt_dropdown":
+            _write_dropdown(entry["_sdt"], value)
+        else:  # sdt_text / sdt_richtext / sdt_combo / sdt_date
             _set_sdt_content(entry["_sdt"], value)
             if kind == "sdt_date":
-                full = _iso_full_date(value)
-                if full is not None:
-                    date_el = entry["_sdt"].find(
-                        f"{qn('w:sdtPr')}/{qn('w:date')}"
-                    )
-                    date_el.set(qn("w:fullDate"), full)
+                label = entry.get("name") or entry.get("tag") or entry.get("alias")
+                note = _write_date(entry["_sdt"], label, value)
+                if note:
+                    notes.append(note)
         name = entry.get("name") or entry.get("tag") or entry.get("alias")
+        if kind.startswith("sdt_"):
+            shown = (value["display"] or value["value"]) if kind == "sdt_dropdown" else value
+            if _write_bound_data(pkg, entry["_sdt"], kind, shown,
+                                 value if kind == "sdt_dropdown" else None):
+                bound.append(name)
         filled[name] = entry["kind"]
     if plan:
         pkg.mark_dirty()
     result = {"filled": filled, "count": len(plan)}
     if unknown:
         result["skipped_unknown"] = sorted(unknown)
+    if notes:
+        result["notes"] = notes
+    if bound:
+        result["bound_data_updated"] = bound
+    if author_note:
+        result["author_note"] = author_note
     return result
 
 
@@ -594,7 +744,7 @@ def set_content_control_value(
         if not matches:
             raise WordMcpError(
                 f"no content control with tag {tag!r}; "
-                "see list_content_controls"
+                "see list_elements type='content_controls'"
             )
         if len(matches) > 1:
             raise AmbiguousTarget(
@@ -607,7 +757,7 @@ def set_content_control_value(
         if entry is None:
             raise WordMcpError(
                 f"no content control with index {index} "
-                f"({len(entries)} controls); see list_content_controls"
+                f"({len(entries)} controls); see list_elements type='content_controls'"
             )
 
     label = entry["tag"] or entry["alias"] or f"index {entry['index']}"
@@ -627,31 +777,114 @@ def set_content_control_value(
             "nothing was changed"
         )
 
+    note = author_note = None
     if kind == "checkbox":
         _set_sdt_checkbox(entry["_sdt"], _as_bool(label, value))
         stored = bool(value)
     elif kind == "dropdown":
         text = _check_text(label, value)
-        item = next(
-            (i for i in entry["_items"] if text in (i["display"], i["value"])),
-            None,
-        )
-        if item is None:
-            raise WordMcpError(
-                f"{text!r} is not an option of dropdown {label!r} "
-                f"(options: {entry['options']}); nothing was changed"
-            )
-        stored = item["display"] or item["value"]
-        _set_sdt_content(entry["_sdt"], stored)
+        item = _dropdown_item(label, text, entry["_items"], entry["options"])
+        stored = _write_dropdown(entry["_sdt"], item)
     else:
-        stored = _check_text(label, value)
+        stored, author_note = _author_text(entry["_sdt"], _check_text(label, value))
         _set_sdt_content(entry["_sdt"], stored)
         if kind == "date":
-            full = _iso_full_date(stored)
-            if full is not None:
-                entry["_pr"].find(qn("w:date")).set(qn("w:fullDate"), full)
+            # The stored date follows the text: set when the text is a date,
+            # removed (with a note for the answer) when it is not.
+            note = _write_date(entry["_sdt"], label, stored)
+    out = {"set": label, "type": kind, "value": stored}
+    if note:
+        out["note"] = note
+    if author_note:
+        out["author_note"] = author_note
+    if _write_bound_data(pkg, entry["_sdt"], kind, stored, item if kind == "dropdown" else None):
+        out["bound_data_updated"] = True
     pkg.mark_dirty()
-    return {"set": label, "type": kind, "value": stored}
+    return out
+
+
+def _author_text(sdt: etree._Element, text: str) -> tuple[str, str | None]:
+    """A control bound to the document's Author (or Last Modified By) shows
+    and writes that property, and an email address is never written into a
+    document as its author: the name that would sign stands in, as
+    set_document_properties does, with the one sentence for the answer."""
+    from ..core import authorship, boundstore
+
+    if not authorship.is_email(text) or not boundstore.author_property(sdt):
+        return text, None
+    name = authorship.for_file(None)
+    return name, authorship.email_note(name)
+
+
+def _write_bound_data(pkg: DocxPackage, sdt: etree._Element, kind: str, stored, item=None) -> bool:
+    """A control bound to the document's data shows the data's value: Word
+    refills it on open, so the value a setter wrote is written there too, in
+    the form Word keeps (a check box true/false, a drop-down its item's
+    value, a date mapped as a date the stored full date, anything else the
+    text). True when the data was written; False for a control that is not
+    bound or whose binding cannot be followed."""
+    from ..core import boundstore
+
+    if boundstore.binding(sdt) is None:
+        return False
+    kind = kind.removeprefix("sdt_")
+    if kind == "checkbox":
+        data = "true" if stored else "false"
+    elif kind == "dropdown":
+        data = (item or {}).get("value") or stored
+    else:
+        data = stored
+        date = sdt.find(f"{qn('w:sdtPr')}/{qn('w:date')}") if kind == "date" else None
+        full = date.get(qn("w:fullDate")) if date is not None else None
+        if full is not None:
+            mapped = date.find(qn("w:storeMappedDataAs"))
+            if mapped is None or mapped.get(qn("w:val")) in ("dateTime", "date"):
+                data = full
+    if not boundstore.set_value(pkg, sdt, data):
+        return False
+    _refresh_bound_twins(pkg, sdt, data)
+    return True
+
+
+def _refresh_bound_twins(pkg: DocxPackage, sdt: etree._Element, data: str) -> None:
+    """Word shows a bound value in every control bound to it at once (the
+    Title of a cover page and of a header, a name repeated in a template), so
+    the other controls bound to the same value show the new one as well. A
+    control holding tracked changes of its own, or content a text cannot
+    replace, is left for Word to refill when it opens the file."""
+    from ..core import boundstore
+    from .stories import story_parts
+
+    key = boundstore.binding(sdt)[:2]
+    for part in ["word/document.xml", *story_parts(pkg)]:
+        if not pkg.has_part(part):
+            continue
+        changed = False
+        for other in list(boundstore.bound_controls(pkg.root(part))):
+            if other is sdt or boundstore.binding(other)[:2] != key:
+                continue
+            content = other.find(qn("w:sdtContent"))
+            if content is None or next(content.iter(qn("w:ins"), qn("w:del")), None) is not None:
+                continue
+            kind = boundstore.control_kind(other)
+            shows = data if kind == "text" else boundstore.shown_for(other, data)
+            if shows is None or boundstore.shown_text(other) == shows:
+                continue
+            try:
+                if kind == "checkbox":
+                    _set_sdt_checkbox(other, data.strip().lower() in ("true", "1"))
+                else:
+                    _set_sdt_content(other, shows)
+            except UnsupportedStructure:
+                continue
+            pr = other.find(qn("w:sdtPr"))
+            if kind == "dropdown":
+                pr.find(qn("w:dropDownList")).set(qn("w:lastValue"), data)
+            elif kind == "date" and boundstore.data_day(data):
+                pr.find(qn("w:date")).set(qn("w:fullDate"), boundstore.data_day(data) + "T00:00:00Z")
+            changed = True
+        if changed:
+            pkg.mark_dirty(part)
 
 
 def insert_content_control(
@@ -699,10 +932,20 @@ def insert_content_control(
     etree.SubElement(pr, qn("w:id")).set(
         qn("w:val"), str(random.randint(1, 2**31 - 1))
     )
+    if not text:
+        # an empty control showed nothing at all, so a blank field
+        # was invisible on the page. It now shows Word's own gray prompt
+        # until it is filled (the fill removes it).
+        etree.SubElement(pr, qn("w:showingPlcHdr"))
     etree.SubElement(pr, qn("w:text"))
     content = etree.SubElement(sdt, qn("w:sdtContent"))
     if text:
         content.append(_new_text_run(ref, text))
+    else:
+        run = etree.SubElement(content, qn("w:r"))
+        rpr = etree.SubElement(run, qn("w:rPr"))
+        etree.SubElement(rpr, qn("w:color")).set(qn("w:val"), "808080")
+        etree.SubElement(run, qn("w:t")).text = PLACEHOLDER_PROMPT
     ref.addnext(sdt)
     pkg.mark_dirty()
     return {

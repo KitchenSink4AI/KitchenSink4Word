@@ -1,6 +1,6 @@
 """Modal-dialog detection via the OS window layer, NOT via COM.
 
-Stress testing showed com_word_status reporting "ready" while
+A stress test showed com_word_status reporting "ready" while
 the user stared at a three-dialog cascade: COM cannot see Word's modal
 dialogs because the dialogs are exactly what blocks COM. The Win32 window
 layer can — a modal Word alert is a visible top-level (or owned) window
@@ -102,6 +102,7 @@ def pending_dialogs(pids: set | None = None) -> list[dict]:
             entry: dict = {
                 "title": _window_text(ctypes, user32, hwnd),
                 "class": cls,
+                "pid": int(pid.value),
             }
             statics = _static_texts(ctypes, user32, hwnd)
             if statics:
@@ -114,3 +115,42 @@ def pending_dialogs(pids: set | None = None) -> list[dict]:
     with contextlib.suppress(Exception):
         user32.EnumWindows(enum_cb, 0)
     return found
+
+
+#: The window class of a Word document frame (one per open document).
+DOCUMENT_CLASS = "OpusApp"
+
+
+def document_windows(pids: set) -> list[dict] | None:
+    """Word's document frames (class OpusApp) of the given processes, as
+    [{pid, title, visible}], read from the window layer (no COM, so it
+    answers while that Word is hung). None when the windows could not be
+    read: a caller deciding whether a Word is the user's takes that as
+    doubt."""
+    mods = _user32()
+    if mods is None:
+        return []
+    ctypes, user32 = mods
+    want = {int(p) for p in pids}
+    found: list[dict] = []
+    failed: list[bool] = []
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    def enum_cb(hwnd, _lp):
+        try:
+            pid = ctypes.c_ulong(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value in want and _class_name(ctypes, user32, hwnd) == DOCUMENT_CLASS:
+                found.append({"pid": int(pid.value),
+                              "title": _window_text(ctypes, user32, hwnd),
+                              "visible": bool(user32.IsWindowVisible(hwnd))})
+        except Exception:
+            failed.append(True)
+        return True
+
+    try:
+        if not user32.EnumWindows(enum_cb, 0):
+            return None
+    except Exception:
+        return None
+    return None if failed else found

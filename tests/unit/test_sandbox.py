@@ -297,7 +297,7 @@ class TestEnforcement:
         pkg2 = DocxPackage(f)
         assert pkg2.body() is not None
 
-    # ---- COM path sandboxing ----
+    # ---- COM path sandboxing (wired evening) ----
 
     def test_com_export_pdf_output_outside_blocked(self, root, tmp_path):
         """Sandbox refuses a PDF export path outside the allowed roots

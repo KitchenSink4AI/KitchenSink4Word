@@ -1,10 +1,11 @@
 """The location-object resolver (core/locate.py).
 
-Covers every selector's happy path, every refusal path, the regression where
-heading text recurring in body prose must refuse with the match list, never
-resolve first-match, occurrence disambiguation, match modes, position
-modifiers, range resolution including inversion, the fresh-document index-0
-rule, entity and curly-quote hints, one-selector-only enforcement, and how
+Covers every selector's happy path, every refusal
+path, the merge-test regression (heading text recurring in body prose must
+refuse with the match list, never resolve first-match), occurrence
+disambiguation, match modes, position modifiers, range resolution
+including inversion, the fresh-document index-0 rule, entity and
+curly-quote hints (Bug 11 / L6), one-selector-only enforcement, and how
 ambiguity refusals surface through envelope.py.
 
 All fixtures are synthetic (python-docx built); nothing here needs the
@@ -100,7 +101,7 @@ def doc(tmp_path) -> DocxPackage:
 @pytest.fixture
 def fresh(tmp_path) -> DocxPackage:
     """A document exactly as create_document produces it: the body holds no
-    w:p at all, only the trailing sectPr (the empty-document precondition)."""
+    w:p at all, only the trailing sectPr (the WS0 precondition)."""
     path = tmp_path / "fresh.docx"
     Document().save(str(path))
     pkg = DocxPackage(path)
@@ -150,7 +151,7 @@ def test_paragraph_non_int_refuses(doc):
 
 
 def test_fresh_document_index_0(fresh):
-    """Index 0 addresses the displayed default empty paragraph, and
+    """WS0: index 0 addresses the displayed default empty paragraph, and
     resolving it never mutates the package."""
     loc = resolve_location(fresh, {"paragraph": 0})
     assert loc.paragraph_index == 0
@@ -449,7 +450,7 @@ def test_search_entity_hint(doc):
 
 
 def test_search_curly_quote_hint(doc):
-    """Straight-quote query vs curly-quote document text."""
+    """L6: straight-quote query vs curly-quote document text."""
     with pytest.raises(TargetNotFound) as ei:
         resolve_location(doc, {"search": {"text": "'curly' quotes"}})
     msg = str(ei.value)
@@ -485,7 +486,7 @@ def test_search_spec_shape(doc):
 
 def test_anchor_unresolvable_is_stale_with_review_hint(doc):
     """An anchor id that matches nothing raises StaleAnchor (closed code
-    STALE_ANCHOR) and points at get_document_view."""
+    STALE_ANCHOR) and points at get_document_view (the view layer)."""
     from word_mcp.core.errors import StaleAnchor
 
     with pytest.raises(StaleAnchor) as ei:
@@ -621,12 +622,12 @@ def test_is_range_spec():
     assert not is_range_spec("3.2")
 
 
-# ------------------------------------------------------ envelope
+# ------------------------------------------------------ envelope integration
 
 
 def test_ambiguity_surfaces_matches_through_envelope(doc):
     """Contract: envelope.refusal on the resolver's AmbiguousTarget
-    emits the Section 6.2 shape (code, matches list, standard hint)."""
+    emits the ambiguity shape (code, matches list, standard hint)."""
     with pytest.raises(AmbiguousTarget) as ei:
         resolve_location(doc, {"after_heading": {"text": "Discussion"}})
     out = envelope.refusal(ei.value)

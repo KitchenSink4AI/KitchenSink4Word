@@ -3,7 +3,6 @@ footnotes; report_tables.docx has none, so part/style creation is exercised).
 """
 
 import shutil
-from pathlib import Path
 
 import pytest
 from docx import Document
@@ -11,8 +10,9 @@ from docx import Document
 from word_mcp.core.errors import TargetNotFound, WordMcpError
 from word_mcp.core.package import DocxPackage, qn
 from word_mcp.ops import notes, read
+from make_corpus import corpus_dir
 
-CORPUS = Path(__file__).resolve().parents[1] / "corpus"
+CORPUS = corpus_dir()  # this session's synthetic corpus (tests/make_corpus.py)
 
 
 @pytest.fixture
@@ -40,7 +40,7 @@ def anchor_from(path):
 # --------------------------------------------------- add into doc WITH notes
 
 
-def test_add_footnote_to_niu(footnotes_doc):
+def test_add_footnote_to_many_footnotes_doc(footnotes_doc):
     pkg = DocxPackage(footnotes_doc)
     n_before = len(read.list_footnotes(pkg))
     anchor = anchor_from(footnotes_doc)
@@ -205,7 +205,7 @@ def test_anchor_ambiguity_needs_occurrence(tables_doc):
     assert result["id"] >= 1
 
 
-def test_niu_edit_survives_full_cycle(footnotes_doc):
+def test_many_footnotes_edit_survives_full_cycle(footnotes_doc):
     """Add + edit + delete on the 171-note document, then verify the untouched
     170 notes are exactly as before."""
     pkg = DocxPackage(footnotes_doc)

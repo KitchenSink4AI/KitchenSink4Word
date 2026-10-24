@@ -1,0 +1,20 @@
+[project]
+name = "kitchensink4-license-community"
+version = "0.2.0"
+description = "Community edition license notices for the KitchenSink4AI editors."
+license = "AGPL-3.0-only"
+license-files = ["LICENSE", "NOTICE.md"]
+authors = [{ name = "KitchenSink4AI", email = "support@kitchensink4.ai" }]
+requires-python = ">=3.12"
+# Empty on purpose: this package has no route to a document API.
+dependencies = []
+
+[project.urls]
+Homepage = "https://kitchensink4.ai"
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]

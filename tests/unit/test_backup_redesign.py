@@ -1,4 +1,4 @@
-"""Slot-based backups (.ks4w-backups/) and
+"""v1.6 Workstream 0 items 2 + 7: slot-based backups (.ks4w-backups/) and
 per-file write serialization. Covers: slot rotation (exactly 2 slots ever),
 anchor idle-gap rotation, hardlink fallback, unicode/Korean and very long
 doc names, the never-absent-target invariant (operation-order recording),
@@ -149,10 +149,15 @@ def test_very_long_doc_name_gets_hash_suffix_and_breadcrumb(tmp_path):
     assert [o["folder"] for o in listing["orphaned_folders"]] == [str(d)]
 
 
-# -------------------------------------------------- never-absent invariant
+# -------------------------------------------------- never-unlinked invariant
 
 
 def test_target_never_absent_during_save(tmp_path, monkeypatch):
+    """The document is never unlinked; its old content is captured (linked
+    into the slot folder) before the final swap, the swap (ReplaceFileW on
+    Windows, a plain replace elsewhere) is the only operation on its path,
+    and the captured link moves onto prev only after the swap, so a refused
+    swap leaves prev as it was."""
     doc = _make_doc(tmp_path)
     srv.insert_paragraphs(str(doc), [{"text": "seed"}])  # anchor set
 
@@ -160,6 +165,7 @@ def test_target_never_absent_during_save(tmp_path, monkeypatch):
     events: list[tuple[str, str, str]] = []
     real_link, real_replace = os.link, os.replace
     real_unlink, real_remove = os.unlink, os.remove
+    real_rfw = safesave._replace_file_w_error
 
     def norm(p):
         return os.path.normcase(os.path.abspath(os.fspath(p)))
@@ -184,13 +190,18 @@ def test_target_never_absent_during_save(tmp_path, monkeypatch):
         lambda p, *a, **kw: (events.append(("unlink", norm(p), "")),
                              real_remove(p, *a, **kw))[1],
     )
+    monkeypatch.setattr(
+        safesave, "_replace_file_w_error",
+        lambda s, d, b=None: (events.append(("replace", norm(s), norm(d))),
+                              real_rfw(s, d, b))[1],
+    )
 
     srv.insert_paragraphs(str(doc), [{"text": "mutation"}])
 
     # The document itself is never unlinked/removed at any point.
     assert all(not (op == "unlink" and src == target) for op, src, _ in events)
-    # Required sequence: capture current target (link), rotate it onto prev,
-    # THEN (and only then) replace the target with the validated temp.
+    # Required sequence: capture the current target (link), replace the
+    # target with the validated temp, and only then move the capture onto prev.
     prev_slot = norm(safesave.slot_dir(doc) / PREV_SLOT)
     i_link = next(
         i for i, (op, src, _) in enumerate(events)
@@ -204,7 +215,7 @@ def test_target_never_absent_during_save(tmp_path, monkeypatch):
         i for i, (op, _, dst) in enumerate(events)
         if op == "replace" and dst == target
     )
-    assert i_link < i_prev < i_target
+    assert i_link < i_target < i_prev
     # The replace onto the target is the ONLY operation that touches its path.
     touches = [
         e for e in events if e[1] == target or e[2] == target

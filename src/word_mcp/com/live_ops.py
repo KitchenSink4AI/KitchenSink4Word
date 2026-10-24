@@ -1,7 +1,7 @@
 """Live implementations of the high-value tools, mirroring the file-based
 parameter shapes and result schemas (plus the standard live fields).
 
-SCHEMA PARITY RULING: the canonical result shape for
+SCHEMA PARITY: the canonical result shape for
 every dual-mode tool is the FILE-mode shape; dict results additionally carry
 "live": true (+ undo/dirty metadata), list results stay flat lists (a list
 cannot carry the live key). Live-only information is ADDITIVE keys only —
@@ -10,7 +10,8 @@ never a different top-level shape. One parsing path for callers.
 Addressing conventions match the file-based layer:
 - paragraph indices are 0-based over BODY-LEVEL paragraphs (paragraphs inside
   tables are excluded from the index, same as ops/read.py's body_items);
-- table_index is 0-based over body-level tables; row/cell are 0-based.
+- table_index is 0-based over all the tables Word shows (Word's Tables
+  collection); row/cell are 0-based.
 
 Replacement strategy: literal finds go through Word's own Find.Execute
 one-at-a-time forward-only (no wrap — immune to offset drift from fields and
@@ -26,6 +27,7 @@ import contextlib
 import re
 
 from ..core.errors import (
+    GuardTripped,
     AmbiguousTarget,
     StaleAnchor,
     TargetNotFound,
@@ -209,7 +211,8 @@ def _sdt_regions(doc) -> list:
     """(start, end) spans of gallery SDT blocks (TOC / List of Figures).
 
     Word hides gallery SDTs completely from COM — they are absent from
-    doc.ContentControls and ParentContentControl returns None inside them, so the block is reconstructed from
+    doc.ContentControls and ParentContentControl returns None inside them
+    (verified empirically) — so the block is reconstructed from
     the TOC-family field range, extended over an adjacent preceding
     TOC-Heading title paragraph (the gallery's standard shape). A custom
     SDT that is neither a content control nor a TOC gallery stays
@@ -239,24 +242,205 @@ def _sdt_regions(doc) -> list:
     return regions
 
 
-def _body_paragraphs(doc) -> list:
-    """Body-level paragraphs, 0-based, matching the file layer's indexing:
-    paragraphs inside tables AND inside content-control/gallery SDT blocks
-    (TOCs, controls) are excluded, exactly like ops/read.py's body_items.
-    Getting this wrong shifts every index and turns mixed-layer workflows
-    into wrong-target edits."""
+def _object_model_kinds(doc) -> tuple[list, list]:
+    """(paragraphs, kinds) read from Word's object model alone: the reading
+    used when Word gives no XML of the open document that lines up with its
+    paragraphs. A paragraph in a table is "table"; one inside a content
+    control Word reports, or inside a table of contents or of figures, is
+    "wrapped"; any other is "body". This guesses: Word hides a gallery's
+    control, misses a block control's first and last paragraphs and writes
+    a Table of Figures as a bare field, so the numbers it gives are never
+    trusted for an edit (_stale_guard refuses)."""
     regions = _sdt_regions(doc)
-    out = []
+    paragraphs, kinds = [], []
     for p in doc.Paragraphs:
+        paragraphs.append(p)
         if p.Range.Information(_WD_WITH_IN_TABLE):
-            continue
-        if _in_content_control(p):
-            continue
-        p_start = p.Range.Start
-        if any(s <= p_start < e for s, e in regions):
-            continue
-        out.append(p)
+            kinds.append("table")
+        elif _in_content_control(p) or any(s <= p.Range.Start < e for s, e in regions):
+            kinds.append("wrapped")
+        else:
+            kinds.append("body")
+    return paragraphs, kinds
+
+
+# ------------------------------------------- the body as the file layer numbers it
+#
+# A paragraph number means the same paragraph on both routes. The file layer
+# numbers a paragraph when it is a direct child of the document body
+# (ops/read.py body_items): a paragraph inside a block content control (a
+# gallery table of contents, a cover page, a bibliography, a control around
+# a whole paragraph) has no number, and a paragraph of a field result (a
+# Table of Figures, a table of contents inserted as a field) has one. Word's
+# object model cannot tell these apart (measured on Word-made documents), so
+# the open document is numbered from Word's own XML of it
+# (Document.WordOpenXML, what Word would save): one entry per paragraph Word
+# enumerates, a table row's end mark included, so the XML and doc.Paragraphs
+# line up one for one, and the count proves it. When they do not line up, or
+# Word gives no XML, the object model's reading stands in for reads and an
+# edit addressed by number refuses (_stale_guard).
+
+_FLAT_MAIN_PART = re.compile(
+    r'<pkg:part\b[^>]*?(?:pkg:name="/word/document\.xml"|'
+    r'pkg:contentType="[^"]*\.main\+xml")[^>]*>\s*<pkg:xmlData>', re.S)
+
+
+def _word_xml_body(doc):
+    """The w:body of the main document part in Word's own flat XML of the
+    open document, parsed alone (pictures and the other parts are never
+    parsed), or None when Word gives none. Document.WordOpenXML gives the
+    whole body even of a document protected for forms (Range.WordOpenXML
+    gives one paragraph there) and is the faster of the two."""
+    from lxml import etree
+
+    from ..core import xmlsafe
+    from ..core.package import qn
+
+    flat = None
+    for read in (lambda: doc.WordOpenXML, lambda: doc.Content.WordOpenXML):
+        try:
+            flat = read()
+        except Exception:
+            flat = None
+        if isinstance(flat, str) and flat:
+            break
+    if not isinstance(flat, str) or not flat:
+        return None
+    m = _FLAT_MAIN_PART.search(flat)
+    if m is None:
+        return None
+    end = flat.find("</pkg:xmlData>", m.end())
+    if end < 0:
+        return None
+    try:
+        root = xmlsafe.fromstring(flat[m.end():end], doc="the open document",
+                                  part="word/document.xml")
+    except (etree.XMLSyntaxError, WordMcpError):
+        return None
+    return root.find(qn("w:body"))
+
+
+def _xml_entries(body) -> list:
+    """One (kind, w:p) per paragraph Word's object model enumerates in the
+    main story, in order: "body" (a direct child of the body: numbered),
+    "wrapped" (inside a block content control, custom XML markup or the
+    shown branch of alternate content: no number), "table" (in a table
+    cell) and "row_end" (a row's end mark, which Word counts as a
+    paragraph; its element is None)."""
+    from ..core.package import qn
+    from ..ops import _flow
+
+    p_tag, tbl_tag = qn("w:p"), qn("w:tbl")
+    out: list = []
+
+    def walk(container, kind):
+        for el in container:
+            if el.tag == p_tag:
+                out.append((kind, el))
+            elif el.tag == tbl_tag:
+                for tr in _flow.rows(el):
+                    for tc in _flow.cells(tr):
+                        walk(tc, "table")
+                    out.append(("row_end", None))
+            else:
+                inner = _flow.inner(el)
+                if inner is not None:
+                    walk(inner, "wrapped" if kind == "body" else kind)
+
+    walk(body, "body")
     return out
+
+
+class _Body:
+    """The open document's body paragraphs, numbered as the file layer
+    numbers them: a sequence of Word Paragraph objects (len, [i], iter).
+
+    proven: the numbers come from Word's own XML of the document, which
+    lined up with Word's paragraphs one for one. xml[i] is paragraph i's
+    w:p in that XML and body its w:body (both None when not proven; why
+    then says what failed). A single lookup asks Word for that one
+    paragraph; iterating, or many lookups, walks Word's paragraphs once."""
+
+    _LOOKUPS = 8
+
+    def __init__(self, doc, kinds, *, xml=None, body=None, why=None, paragraphs=None):
+        self._doc = doc
+        self.kinds = kinds
+        self.ordinals = [k for k, kind in enumerate(kinds) if kind == "body"]
+        self.xml = xml
+        self.body = body
+        self.proven = why is None
+        self.why = why
+        self._all = paragraphs
+        self._items: dict = {}
+
+    def __len__(self) -> int:
+        return len(self.ordinals)
+
+    def _every(self) -> list:
+        if self._all is None:
+            self._all = list(self._doc.Paragraphs)
+        return self._all
+
+    def __getitem__(self, i):
+        if isinstance(i, slice):
+            return [self[j] for j in range(*i.indices(len(self)))]
+        if i < 0:
+            i += len(self)
+        if not 0 <= i < len(self):
+            raise IndexError("body paragraph index out of range")
+        if self._all is not None:
+            return self._all[self.ordinals[i]]
+        if i not in self._items:
+            if len(self._items) >= self._LOOKUPS:
+                return self._every()[self.ordinals[i]]
+            self._items[i] = self._doc.Paragraphs(self.ordinals[i] + 1)
+        return self._items[i]
+
+    def __iter__(self):
+        if self._all is not None:
+            for k in self.ordinals:
+                yield self._all[k]
+            return
+        seen, want, n = [], self.ordinals, 0
+        for k, p in enumerate(self._doc.Paragraphs):
+            seen.append(p)
+            if n < len(want) and want[n] == k:
+                n += 1
+                yield p
+        self._all = seen
+
+    def rows(self):
+        """(kind, Word paragraph, number or None) for every paragraph of the
+        main story but a table row's end mark, in order."""
+        n = 0
+        for p, kind in zip(self._every(), self.kinds):
+            if kind == "row_end":
+                continue
+            yield kind, p, (n if kind == "body" else None)
+            if kind == "body":
+                n += 1
+
+
+def _body_paragraphs(doc) -> _Body:
+    """Body-level paragraphs, 0-based, numbered exactly as the file layer
+    numbers them (ops/read.py body_items), from Word's own XML of the open
+    document (see the section comment above). Getting this wrong shifts
+    every index and turns an edit by number into a wrong-target edit."""
+    body = _word_xml_body(doc)
+    entries = _xml_entries(body) if body is not None else None
+    try:
+        count = int(doc.Paragraphs.Count)
+    except Exception:
+        count = -1
+    if entries is not None and len(entries) == count:
+        return _Body(doc, [kind for kind, _el in entries],
+                     xml=[el for kind, el in entries if kind == "body"], body=body)
+    why = ("Word gave no XML of the open document" if entries is None else
+           f"Word's XML of the open document holds {len(entries)} paragraphs and table row "
+           f"ends where Word counts {count} paragraphs")
+    paragraphs, kinds = _object_model_kinds(doc)
+    return _Body(doc, kinds, why=why, paragraphs=paragraphs)
 
 
 def _deleted_spans(doc) -> list:
@@ -265,7 +449,7 @@ def _deleted_spans(doc) -> list:
     Range.Text includes deleted text ONLY when the user's view shows all
     markup inline (wdRevisionsMarkupAll = 2); in Simple/No-Markup views the
     deleted text is absent and subtracting these spans would eat VISIBLE
-    text. The view state is read, never
+    text (verified empirically). The view state is read, never
     changed. When the view is unreadable, no subtraction happens — wrong
     extra text is safer than silently dropped text."""
     spans = []
@@ -334,32 +518,262 @@ def _texts_equivalent(file_text: str, live_text: str) -> bool:
 
 def _stale_guard(session, paras, index: int, expected: str | None,
                  what: str) -> None:
-    """Refuse when a snapshot-resolved index cannot be trusted: the open
-    document has unsaved changes AND the live paragraph no longer carries
-    the text the selector matched on disk. expected=None disables the
-    check (index/cursor addressing, where no snapshot text was involved)."""
-    if expected is None:
-        return
-    with contextlib.suppress(Exception):
-        if session.doc.Saved:
-            return
+    """Refuse an edit at paragraph `index` when that number cannot be
+    trusted to name the paragraph the caller means. Three checks:
+
+    1. the numbering itself: paras.proven is False when Word's XML of the
+       open document did not line up with its paragraphs (_body_paragraphs),
+       so every number is a guess;
+    2. a SAVED document reads as its file, so paragraph `index` must be the
+       file's paragraph `index`: the same run of numbered and unnumbered
+       paragraphs up to it, and the same words (_saved_file_guard). Word
+       drops custom XML markup and brings in imported chunks (altChunk)
+       as paragraphs of its own when it opens a file, so the two can
+       differ;
+    3. with UNSAVED changes, a location a text selector resolved on the
+       saved file (expected) must still read the same in Word; index and
+       cursor addressing pass expected=None and are trusted as the open
+       document's own numbers (the live reads give the same numbers)."""
+    if getattr(paras, "proven", True) is False:
+        raise UnsupportedStructure(
+            f"{what}: the paragraph numbers of this open document cannot be "
+            f"matched to its paragraphs in Word ({paras.why}), so an edit by "
+            "number could change the wrong paragraph. Nothing was changed. "
+            "Save and close the document in Word, then edit the file, or "
+            "change the words with search_and_replace."
+        )
     if not 0 <= index < len(paras):
         return  # the op's own bounds check raises the precise error
-    if not _texts_equivalent(expected, _para_text(paras[index])):
+    saved = False
+    with contextlib.suppress(Exception):
+        saved = bool(session.doc.Saved)
+    if saved:
+        _saved_file_guard(session, paras, index, what)
+        return
+    if expected is None:
+        return
+    if _texts_equivalent(expected, _para_text(paras[index])):
+        return
+    xml = getattr(paras, "xml", None)
+    if xml is not None:
+        from ..ops.read import paragraph_text
+
+        if _stable_text_of(expected) == _stable_text_of(paragraph_text(xml[index])):
+            return
+    raise StaleAnchor(
+        f"{what}: the open document has UNSAVED changes and paragraph "
+        f"{index} no longer matches the saved file this location was "
+        "resolved against (locations resolve against the last saved "
+        "state). Save the document in Word (com_save_document) and "
+        "retry."
+    )
+
+
+_NOTE_MARK_RE = re.compile(r"\[(?:fn|en):\d+\]")
+
+
+def _stable_text_of(text: str) -> str:
+    """Letters and digits only: what two readings of the same paragraph
+    share whatever marks, breaks and spacing each writes."""
+    return "".join(ch for ch in _NOTE_MARK_RE.sub("", text) if ch.isalnum())
+
+
+def _outside_text(p) -> str:
+    """A w:p's words outside its fields and links: what stays when Word
+    recomputes a field's shown result on opening a file (a DATE, a PAGE)
+    or writes a link the other way round (a w:hyperlink element in one
+    reading, a HYPERLINK field in the other: measured, both directions)."""
+    from ..core.package import qn
+    from ..ops.read import _in_removed, run_text, shown_runs
+
+    fld_char, fld_type = qn("w:fldChar"), qn("w:fldCharType")
+    skip_in = (qn("w:fldSimple"), qn("w:hyperlink"))
+    open_fields: list[bool] = []  # one entry per open field
+    parts = []
+    for r in shown_runs(p):
+        chars = r.findall(fld_char)
+        for fc in chars:
+            kind = fc.get(fld_type)
+            if kind == "begin":
+                open_fields.append(True)
+            elif kind == "end" and open_fields:
+                open_fields.pop()
+        if chars or open_fields or _in_removed(r, p):
+            continue
+        if any(a.tag in skip_in for a in r.iterancestors() if a is not p):
+            continue
+        parts.append(run_text(r))
+    return _stable_text_of("".join(parts))
+
+
+def _same_words(a, b) -> bool:
+    """Whether two readings of a paragraph (Word's XML of the open document,
+    the saved file's XML) hold the same words: the same text whatever
+    marks, breaks and spacing each writes, or, where Word recomputed a
+    field's result or wrote a link the other way, the same words outside
+    fields and links."""
+    from ..ops.read import paragraph_text
+
+    if _stable_text_of(paragraph_text(a)) == _stable_text_of(paragraph_text(b)):
+        return True
+    return _outside_text(a) == _outside_text(b)
+
+
+#: the saved file's layout, by (path, size, modified time): read once per
+#: version of the file, not once per edit
+_SAVED_LAYOUT: dict = {}
+
+
+def _saved_layout(path: str):
+    """(kinds, numbered w:p elements) of the saved file at `path`, read from
+    a copy (Word grants shared reads of a file it holds open), or None when
+    it cannot be read."""
+    import os
+    import shutil
+    import stat
+    import tempfile
+
+    from ..core import sandbox as _sandbox
+    from ..core.package import DocxPackage
+
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    key = (os.path.normcase(os.path.abspath(path)), st.st_size, st.st_mtime_ns)
+    if _SAVED_LAYOUT.get("key") == key:
+        return _SAVED_LAYOUT["layout"]
+    fd, tmp = tempfile.mkstemp(suffix=".ks4w-numbers.docx")
+    os.close(fd)
+    try:
+        shutil.copyfile(path, tmp)
+        with _sandbox.server_made(tmp):
+            pkg = DocxPackage(tmp)
+        entries = _xml_entries(pkg.body())
+    except Exception:
+        return None
+    finally:
+        with contextlib.suppress(OSError):
+            os.chmod(tmp, stat.S_IWRITE)
+            os.remove(tmp)
+    layout = ([kind for kind, _el in entries], [el for kind, el in entries if kind == "body"])
+    _SAVED_LAYOUT.clear()
+    _SAVED_LAYOUT.update(key=key, layout=layout)
+    return layout
+
+
+def _saved_file_guard(session, paras, index: int, what: str) -> None:
+    """On a saved document, prove that paragraph `index` of the open
+    document is paragraph `index` of its file: the numbered and unnumbered
+    paragraphs outside tables run the same way up to it (its position), and
+    it reads the same, field results, links and marks aside (its words). Refuse
+    when either differs, when the session names no saved file (the server's
+    live session carries the file Word opened: live._opened_from), or when the
+    file cannot be read."""
+    xml = getattr(paras, "xml", None)
+    if xml is None:
+        return  # no XML reading to compare (a reading without Word's XML is refused above)
+    path = getattr(session, "path", None)
+    refusal = (
+        f"{what}: paragraph {index} of the open document cannot be matched "
+        f"to paragraph {index} of the saved file"
+    )
+    if not path:
         raise StaleAnchor(
-            f"{what}: the open document has UNSAVED changes and paragraph "
-            f"{index} no longer matches the saved file this location was "
-            "resolved against (locations resolve against the last saved "
-            "state). Save the document in Word (com_save_document) and "
-            "retry."
+            refusal + " (Word did not name the file it opened the document "
+            "from). Nothing was changed. Close the document in Word and edit "
+            "the file, or change the words with search_and_replace."
         )
+    saved = _saved_layout(path)
+    tail = (
+        ". Nothing was changed. Save the document in Word (word_app "
+        "com_save_document), read the paragraph numbers again with get_text, "
+        "and retry. The numbers can change when the document is saved: find the "
+        "paragraph you meant by its words, not by the old number."
+    )
+    # The route that needs no save comes first, and a save, which writes the open document as Word holds it
+    # (with whatever Word changed when it opened it), waits for the user: a weaker model saved unasked.
+    # The quote above can be shortened and the saved words may not be in the open document, so the caller
+    # finds the paragraph by its words in the open document, not by the quote.
+    word_changed_tail = (
+        ". Nothing was changed. To change the paragraph without saving, find it in "
+        "the open document by its words (get_text reads the open document; the saved "
+        "file's words are quoted above, shortened when long) and change it with "
+        "search_and_replace. A save in Word (word_app com_save_document) writes the "
+        "open document as Word now holds it into the file, including any changes Word "
+        "made when it opened it, so save only if the user agrees; after a save, read "
+        "the paragraph numbers again with get_text and find the paragraph you meant "
+        "by its words, not by the old number."
+    )
+    if saved is None:
+        raise StaleAnchor(refusal + " (the saved file could not be read)" + tail)
+    kinds, numbered = saved
+
+    def run(seq, upto):
+        out, n = [], 0
+        for kind in seq:
+            if kind not in ("body", "wrapped"):
+                continue
+            out.append(kind)
+            if kind == "body":
+                if n == upto:
+                    return out
+                n += 1
+        return None
+
+    live_run, file_run = run(paras.kinds, index), run(kinds, index)
+    if live_run is None or file_run is None or live_run != file_run:
+        raise StaleAnchor(
+            refusal + _which_paragraphs(xml, numbered, index)
+            + ". Word numbers the paragraphs before it differently "
+            "from the file, because it changed the document when it opened "
+            "it (it drops custom XML markup, writes block alternate content "
+            "and some repeating sections as ordinary paragraphs, and brings in "
+            "imported content as paragraphs of its own), so a number taken "
+            "from the saved file names a different paragraph here" + word_changed_tail
+        )
+    if not _same_words(xml[index], numbered[index]):
+        raise StaleAnchor(refusal + _which_paragraphs(xml, numbered, index)
+                          + ". Its words differ from the file's" + word_changed_tail)
+
+
+def _which_paragraphs(xml, numbered, index: int) -> str:
+    """What the saved file's paragraph `index` reads, Word's number for it in
+    the open document (when exactly one of Word's numbered paragraphs reads
+    the same), and what Word's paragraph `index` reads. While the document is
+    open the reads give Word's numbers and a read of the file refuses, so
+    the refusal is the only place a caller learns what the file's number
+    names. Empty when neither can be read."""
+    from ..ops.read import paragraph_text
+
+    def quoted(el) -> str:
+        text = " ".join(paragraph_text(el).split())
+        return '"%s"' % (text if len(text) <= 120 else text[:117] + "...")
+
+    parts = []
+    try:
+        if 0 <= index < len(numbered):
+            mine = numbered[index]
+            hits = [i for i, el in enumerate(xml) if _same_words(el, mine)]
+            where = (", which Word numbers %d in the open document" % hits[0]
+                     if len(hits) == 1 else
+                     ", which Word does not number in the open document"
+                     if not hits else "")
+            parts.append(": paragraph %d of the saved file reads %s%s"
+                         % (index, quoted(mine), where))
+        if 0 <= index < len(xml):
+            parts.append("%s Word's paragraph %d reads %s"
+                         % (";" if parts else ":", index, quoted(xml[index])))
+    except Exception:  # noqa: BLE001 (the refusal stands without the names)
+        return ""
+    return "".join(parts)
 
 
 # ------------------------------------------- validate-at-execution guard
 #
 # The stale guard above answers "did the SNAPSHOT this index came from
-# drift". This one answers a different question, found in
-# concurrency testing: did SOMEONE ELSE move this index between the
+# drift". This one answers a different question:
+# did SOMEONE ELSE move this index between the
 # call that resolved it and the call that uses it.
 #
 # The matrix ran the race for real. One process resolved a paragraph
@@ -387,7 +801,7 @@ def _expect_guard(paras, index: int, expect: str | None, what: str) -> None:
         return  # the op's own bounds check raises the precise error
     current = _para_text(paras[index])
     if expect not in current:
-        raise TargetNotFound(
+        raise GuardTripped(
             f"{what}: paragraph {index} does not contain the expected text "
             f"{expect[:80]!r}; its current text begins: {current[:120]!r}. "
             "Paragraph indices shift after insert/delete operations, "
@@ -397,15 +811,36 @@ def _expect_guard(paras, index: int, expect: str | None, what: str) -> None:
 
 
 def _hex_to_wdcolor(color: str) -> int:
-    h = color.lstrip("#")
-    if len(h) != 6:
-        raise WordMcpError(f"color must be 6-digit hex, got {color!r}")
+    from ..core.colors import hex6
+
+    h = hex6(color)  # the one colour rule, same as the file route
     r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
     return r + (g << 8) + (b << 16)
 
 
-def _track_guard(session, track: bool, author: str):
-    doc, app, guard = session.doc, session.app, session.guard
+def _track_guard(session, track: bool | None, author: str | None) -> bool:
+    """Decide and set tracking for one live write; returns whether it is
+    tracked (also kept on the session for _tracked_result).
+
+    track=None (the caller did not say) follows the open document: a
+    document with Track Changes on records the edit, as the file route
+    does for a document saved with tracking on. track=False still writes
+    untracked (tracking is switched off for the call and restored).
+
+    The user's Office identity (Application.UserName / UserInitials)
+    is never changed, not even for the call: a restore cannot be guaranteed
+    if the process dies mid-call, and a signed-in Word ignores it anyway.
+    Word records its own user as the author; the result says who."""
+    doc, guard = session.doc, session.guard
+    from_doc = False
+    if track is None:
+        try:
+            track = bool(doc.TrackRevisions)
+        except Exception:  # noqa: BLE001
+            track = False
+        from_doc = track
+    session._track_eff = bool(track)
+    session._track_from_doc = from_doc
     if track:
         # per-author revision counts BEFORE the edit: Revisions is ordered
         # by document position, so "the last revision" is NOT the newest —
@@ -416,24 +851,29 @@ def _track_guard(session, track: bool, author: str):
                 counts[rev.Author] = counts.get(rev.Author, 0) + 1
         session._rev_authors_before = counts
         guard.set(doc, "TrackRevisions", True)
-        guard.set(app, "UserName", author)
-        guard.set(app, "UserInitials", "".join(
-            w[0] for w in author.split()[:3] if w
-        ) or "A")
     else:
         # forced off: visible tracked deletions re-match Find patterns
         guard.set(doc, "TrackRevisions", False)
+    return bool(track)
 
 
-def _tracked_result(session, track: bool, author: str, payload: dict) -> dict:
+def _tracked_result(session, track: bool, author: str | None, payload: dict) -> dict:
     """Live tracked-change attribution is BEST-EFFORT: Word 365 signed into
     an Office account overrides Application.UserName with the account
-    identity. Report the effective author instead of silently lying."""
+    identity. Report the effective author instead of silently lying.
+
+    Author None means no author was asked for, so Word's own
+    user signs, which is the user default; the result says who that was,
+    with no note, since nothing differs from what was asked."""
+    track = getattr(session, "_track_eff", track)
     if not track:
         return payload
     payload["tracked"] = True
-    payload["tracked_as"] = author       # file-mode parity key
-    payload["author_requested"] = author
+    if getattr(session, "_track_from_doc", False):
+        payload["track_from_document_setting"] = True
+    if author is not None:
+        payload["tracked_as"] = author       # file-mode parity key
+        payload["author_requested"] = author
     try:
         doc = session.doc
         before = getattr(session, "_rev_authors_before", {})
@@ -444,17 +884,31 @@ def _tracked_result(session, track: bool, author: str, payload: dict) -> dict:
         if len(grown) == 1:
             effective = grown[0]
             payload["author_effective"] = effective
-            if effective != author:
+            if author is None:
+                payload["tracked_as"] = effective
+            elif effective != author:
+                payload["tracked_as"] = effective
                 payload["author_note"] = (
-                    "Word is signed into an Office account and attributed "
-                    "the revisions to it; the requested author name applies "
-                    "only when Word's 'always use these values' privacy "
-                    "option is on"
+                    "on a document open in Word, Word records tracked changes "
+                    "under its own user name; this server does not change "
+                    "that name. Edit the closed file to record them as "
+                    "the requested author"
                 )
         elif grown:
             payload["author_effective"] = grown
     except Exception:
         pass
+    if "tracked_as" not in payload:
+        with contextlib.suppress(Exception):
+            payload["tracked_as"] = str(session.doc.Application.UserName)
+    if "tracked_as" in payload:
+        # Whose name this is: Word signs with its own Office user name unless
+        # it recorded the very name that was asked for.
+        if author is not None and payload["tracked_as"] == author:
+            from ..core import authorship
+            payload["author_source"] = authorship.source_of(author)
+        else:
+            payload["author_source"] = "office_username"
     return payload
 
 
@@ -502,11 +956,19 @@ def _protected_span_end(story, rng):
     return None
 
 
+def word_text(text: str) -> str:
+    """The file route's rule on the live route. "\n" (and "\r\n")
+    is a manual line break, which Word's object model writes as \v; a bare
+    \n or \r would start a new paragraph instead."""
+    return text.replace("\r\n", "\v").replace("\n", "\v").replace("\r", "\v")
+
+
 def _assign_text(rng, text: str):
     """Range text assignment respecting COM's single-string size limit.
     Short strings assign directly; long ones clear the range then insert in
     chunks (InsertAfter extends the range to cover everything inserted, so
     rng covers the full replacement afterwards either way)."""
+    text = word_text(text)
     if len(text) <= _ASSIGN_CHUNK:
         rng.Text = text
         return
@@ -517,7 +979,7 @@ def _assign_text(rng, text: str):
 def _deletion_end_at(rng):
     """Max End of tracked DELETIONS overlapping rng, or None.
     FAIL-CLOSED: a COM failure while reading revisions raises WordBusy —
-    testing showed that treating an unreadable revision
+    a stress test proved that treating an unreadable revision
     state as "no revision" lets a tracked replace re-match its own
     deletion markup and spin (ERPERPERP...); never replace unverified."""
     try:
@@ -536,8 +998,61 @@ def _deletion_end_at(rng):
         ) from exc
 
 
+def _changed_part(story, rng, old: str, new: str, marked: list | None = None):
+    """For a tracked replace: the part of the match that actually changes,
+    as a range, and the words that go there, so that Word marks only the
+    changed words, as a tracked replace of a closed file does (the shared
+    tokenizer, _worddiff.changed_middle). (None, None) when the replacement
+    equals the matched text. When the narrowed range does not read back as
+    the words it should hold (a character Word counts that the text does
+    not show), the whole match is replaced, as before. marked, when given,
+    receives {deleted, inserted} for each change."""
+    from ..ops import _worddiff
+
+    offset, old_words, new_words = _worddiff.changed_middle(old, new)
+    if not old_words and not new_words:
+        return None, None
+    part = story.Duplicate
+    start = rng.Start + offset
+    part.SetRange(start, start + len(old_words))
+    try:
+        reads_back = (part.Text or "") == old_words
+    except Exception:  # noqa: BLE001
+        reads_back = False
+    if not reads_back:
+        if marked is not None:
+            marked.append({"deleted": old, "inserted": new,
+                           "where": _words_before(story, rng.Start)})
+        return rng, new
+    if marked is not None:
+        marked.append({"deleted": old_words, "inserted": new_words,
+                       "where": _words_before(story, start)})
+    return part, new_words
+
+
+def _words_before(story, at: int) -> str:
+    """Where a change starts, as the words just before it (the live route
+    has no paragraph numbers to give)."""
+    try:
+        ctx = story.Duplicate
+        ctx.SetRange(max(at - 40, story.Start), at)
+        window = ctx.Text or ""
+    except Exception:  # noqa: BLE001
+        return "in the document"
+    # Only the words since the paragraph (or table cell) began.
+    since = window.replace("\x07", "\r").rsplit("\r", 1)[-1]
+    if not since:
+        return "at the start of a paragraph"
+    since = since.replace(chr(11), " ")
+    if len(since) == len(window) and at - 40 > story.Start:
+        # Cut short: start at a whole word.
+        since = "..." + (since.split(" ", 1)[1] if " " in since[:-1] else since)
+    return f'right after "{since}"'
+
+
 def _replace_literal(
-    story, find: str, replace: str, *, tracked: bool = False
+    story, find: str, replace: str, *, tracked: bool = False,
+    marked: list | None = None,
 ) -> tuple:
     """Find-only then manual text assignment, one match at a time, forward
     only. Matches inside fields/content controls are SKIPPED (see
@@ -545,7 +1060,8 @@ def _replace_literal(
     the search resumes after each replacement, and the iteration budget is
     tied to the PRE-EDIT match count so no regeneration pathology can spin.
 
-    Tracked-mode loop guarantees:
+    Tracked-mode loop guarantees (stress report bug 1 — the tracked
+    replace that looped 51 times re-matching its own deletion markup):
     1. matches carrying a tracked deletion are skipped, and the revision
        read FAILS CLOSED (_deletion_end_at) — an unreadable state aborts
        instead of replacing;
@@ -557,6 +1073,12 @@ def _replace_literal(
        PRE-EDIT occurrence count of the full find string — tracked
        replacement removes nothing from the story, so replaceable sites
        cannot exceed that count even if COM misreports revisions.
+
+    A tracked replace marks only the words that change (_changed_part):
+    the words the match and the replacement share at either end stay as
+    they are, so adding words after a phrase is one tracked insertion. The
+    search then resumes past the whole original match, its unchanged end
+    included.
 
     Finds longer than Word's ~255-char Find.Text limit are located via
     the first ~250 chars, the range is extended to the full find length, and
@@ -618,37 +1140,53 @@ def _replace_literal(
         elif deleted_rev_end is not None:
             skipped_deleted += 1
             resume = max(deleted_rev_end, rng.End)
-        else:
+        elif tracked:
             check_text_safe(replace)
-            match_start = rng.Start
-            _assign_text(rng, replace)  # rng covers the replacement after
+            match_start, match_end = rng.Start, rng.End
+            target, words = _changed_part(story, rng, find, replace, marked)
             done += 1
-            resume = rng.End
-            if tracked:
-                # guarantee 2: the replaced text stays in the story as a
-                # tracked deletion adjacent to the insertion — advance
-                # resume past that markup so it can never be re-matched
-                # (fail-closed via _deletion_end_at on COM failure)
+            if target is None:
+                resume = match_end      # the replacement equals the match
+            else:
+                # The unchanged words after the change (none when the whole
+                # match is replaced).
+                tail = match_end - target.End
+                removed = target.End - target.Start
+                _assign_text(target, words)  # target covers the new words
+                resume = target.End
+                # guarantee 2: the replaced words stay in the story as a
+                # tracked deletion beside the insertion; advance past that
+                # markup so it can never be re-matched (fail-closed via
+                # _deletion_end_at on COM failure), then past the unchanged
+                # end of the match
                 probe_rng = story.Duplicate
                 probe_rng.SetRange(
                     match_start,
-                    min(story.End, resume + len(find) + 1),
+                    min(story.End, resume + removed + 1),
                 )
                 own_markup_end = _deletion_end_at(probe_rng)
                 if own_markup_end is not None:
                     resume = max(resume, own_markup_end)
+                resume += tail
+        else:
+            check_text_safe(replace)
+            _assign_text(rng, replace)  # rng covers the replacement after
+            done += 1
+            resume = rng.End
         rng.SetRange(resume, max(story.End, resume))
         if rng.Start >= rng.End:
             break
     return done, skipped, skipped_deleted
 
 
-def _replace_regex(story, find: str, replace: str) -> tuple:
+def _replace_regex(story, find: str, replace: str, *, tracked: bool = False,
+                   marked: list | None = None) -> tuple:
     """Python-regex over story text, applied right-to-left. Each span is
     verified to still hold the matched text before replacing; a mismatch
     means field machinery shifted COM offsets past that point, so that
     match is SKIPPED and reported rather than corrupting or refusing the
-    whole story (matches before the first field always line up).
+    whole story (matches before the first field always line up). A
+    tracked replace marks only the words that change (_changed_part).
     Returns (replaced, skipped_offset_drift)."""
     if _rx.finditer(find, ""):
         # z*-style patterns match the empty string at every position and
@@ -662,6 +1200,7 @@ def _replace_regex(story, find: str, replace: str) -> tuple:
     matches = _rx.finditer(find, text)
     done = 0
     skipped = 0
+    here: list = []  # marked words, last match first
     for m in reversed(matches):
         sub = story.Duplicate
         sub.SetRange(m.start(), m.end())
@@ -670,8 +1209,16 @@ def _replace_regex(story, find: str, replace: str) -> tuple:
             continue
         replacement = m.expand(replace)
         check_text_safe(replacement)
+        if tracked:
+            sub, replacement = _changed_part(story, sub, m.group(0), replacement,
+                                             here)
+            if sub is None:          # the replacement equals the match
+                done += 1
+                continue
         _assign_text(sub, replacement)
         done += 1
+    if marked is not None:
+        marked.extend(reversed(here))
     return done, skipped
 
 
@@ -681,12 +1228,15 @@ def search_and_replace(
     scope: str = "body",
     max_replacements: int | None = None,
     track: bool = False,
-    author: str = "Claude",
+    author: str | None = None,
 ) -> dict:
     def body(session):
         doc = session.doc
         stories = _stories(doc, scope)
-        _track_guard(session, track, author)
+        # The effective setting: a document with Track Changes on records the
+        # edit even when the caller did not say, and its tracked replaces
+        # mark only the changed words too.
+        tracked = _track_guard(session, track, author)
 
         # pre-count for the blast-radius guard, before ANY change
         if max_replacements is not None:
@@ -700,12 +1250,12 @@ def search_and_replace(
                     for story in stories:
                         total += _count_matches(story, find)
             if total > max_replacements:
-                raise WordMcpError(
+                raise GuardTripped(
                     f"{total} matches exceed max_replacements="
                     f"{max_replacements}; nothing was changed"
                 )
 
-        # RESULT SHAPE: canonical file-mode shape —
+        # RESULT SHAPE (schema parity): canonical file-mode shape —
         # {"replaced": {find: n}, "total": n} — plus live-only additive keys
         # (skip counters, notes). The old items[]/total_replacements live
         # shape is retired.
@@ -714,6 +1264,7 @@ def search_and_replace(
         skipped_deletions: dict = {}
         skipped_drift: dict = {}
         notes: list = []
+        marked: list = []  # the words each tracked replacement marked
         total = 0
         for item in replacements:
             find, replace = item["find"], item.get("replace", "")
@@ -721,13 +1272,14 @@ def search_and_replace(
             n = in_fields = drift = in_deletions = 0
             if item.get("regex"):
                 for story in stories:
-                    done, skipped = _replace_regex(story, find, replace)
+                    done, skipped = _replace_regex(story, find, replace,
+                                                   tracked=tracked, marked=marked)
                     n += done
                     drift += skipped
             else:
                 for story in stories:
                     done, skipped, skipped_del = _replace_literal(
-                        story, find, replace, tracked=track
+                        story, find, replace, tracked=tracked, marked=marked
                     )
                     n += done
                     in_fields += skipped
@@ -754,6 +1306,10 @@ def search_and_replace(
                     notes.append(note)
             total += n
         result = {"replaced": replaced, "total": total, "scope": scope}
+        if tracked:
+            from ..ops.text import tracked_summary
+
+            result.update(tracked_summary(marked))
         if skipped_fields:
             result["skipped_inside_fields"] = skipped_fields
         if skipped_deletions:
@@ -776,7 +1332,7 @@ def get_text(
     end: int | None = None,
     contains: str | None = None,
 ) -> list:
-    """FILE-MODE SHAPE: a flat list of paragraph entries
+    """FILE-MODE SHAPE (L9 parity): a flat list of paragraph entries
     {index, text, style, heading_level?}, SDT paragraphs appended with
     index None + in_sdt true. Live styles are Word's LOCALIZED display
     names (Style.NameLocal); file mode reports style IDs."""
@@ -798,12 +1354,13 @@ def get_text(
 
         # end is EXCLUSIVE, matching the file layer's slice semantics
         stop = len(paras) if end is None else min(end, len(paras))
+        numbered = list(paras)  # one walk over Word's paragraphs
         for i in range(max(0, start), stop):
-            entry = _entry(paras[i], i)
+            entry = _entry(numbered[i], i)
             if contains is not None and contains not in entry["text"]:
                 continue
             try:
-                lvl = paras[i].OutlineLevel
+                lvl = numbered[i].OutlineLevel
                 if 1 <= lvl <= 9:
                     entry["heading_level"] = lvl
             except Exception:
@@ -813,14 +1370,8 @@ def get_text(
         # listed with index None so they are readable but never shift body
         # indices
         if contains is None and start == 0 and end is None:
-            regions = _sdt_regions(doc)
-            for p in doc.Paragraphs:
-                if p.Range.Information(_WD_WITH_IN_TABLE):
-                    continue
-                in_sdt = _in_content_control(p) or any(
-                    s <= p.Range.Start < e for s, e in regions
-                )
-                if in_sdt:
+            for kind, p, _number in paras.rows():
+                if kind == "wrapped":
                     entry = _entry(p, None)
                     if entry["text"]:
                         entry["in_sdt"] = True
@@ -831,7 +1382,7 @@ def get_text(
 
 
 def get_outline(path: str) -> list:
-    """FILE-MODE SHAPE: flat list of
+    """FILE-MODE SHAPE (L9 parity): flat list of
     {paragraph_index, level, text, detected_via}. Word's OutlineLevel is the
     EFFECTIVE value, so outlineLvl-based template headings are seen
     live for free; detected_via distinguishes built-in Heading styles from
@@ -877,7 +1428,7 @@ def get_document_info(path: str) -> dict:
             "endnotes": doc.Endnotes.Count,
             "comments": doc.Comments.Count,
             "revisions": doc.Revisions.Count,
-            # ComputeStatistics matches Word's status bar; Words.Count
+            # L1 fix: ComputeStatistics matches Word's status bar; Words.Count
             # counted punctuation and paragraph marks (~18% high).
             "words": int(doc.ComputeStatistics(_WD_STAT_WORDS)),
             "track_revisions": bool(doc.TrackRevisions),
@@ -901,7 +1452,7 @@ def get_document_info(path: str) -> dict:
 
 
 def _table_spans(doc) -> list:
-    """[(start, end, table_index)] for body tables, for match attribution."""
+    """[(start, end, table_index)] for Word's tables, for match attribution."""
     spans = []
     with contextlib.suppress(Exception):
         for i in range(1, doc.Tables.Count + 1):
@@ -913,7 +1464,7 @@ def _table_spans(doc) -> list:
 def find_text(
     path: str, query: str, regex: bool = False, context_chars: int = 60
 ) -> list:
-    """FILE-MODE SHAPE: flat list of match entries —
+    """FILE-MODE SHAPE (L9 parity): flat list of match entries —
     {paragraph_index, match, context} for body paragraphs,
     {table_index, row, cell, match, context} for table cells, plus
     live-only labeled extras {in_sdt: true, match, context} for content
@@ -931,21 +1482,16 @@ def find_text(
     def body(session):
         doc = session.doc
         deleted = _deleted_spans(doc)
-        regions = _sdt_regions(doc)
         tables = _table_spans(doc)
         matches = []
         truncated_note = {
             "truncated": True,
             "note": "500-match cap reached; narrow the query",
         }
-        body_idx = -1
-        for p in doc.Paragraphs:
-            in_table = bool(p.Range.Information(_WD_WITH_IN_TABLE))
-            in_sdt = _in_content_control(p) or any(
-                s <= p.Range.Start < e for s, e in regions
-            )
-            if not in_table and not in_sdt:
-                body_idx += 1
+        # the body paragraphs numbered as the file layer numbers them
+        for kind, p, body_idx in _body_paragraphs(doc).rows():
+            in_table = kind == "table"
+            in_sdt = kind == "wrapped"
             text = _para_text(p, deleted)
             found = (
                 _rx.finditer(query, text)
@@ -1150,7 +1696,9 @@ def get_comments(path: str, author: str | None = None) -> list:
             entry["reply_to"] = reply_to
             out.append(entry)
         if author is not None:
-            out = [e for e in out if e["author"] == author]
+            from ..core.authorship import matches
+
+            out = [e for e in out if matches(e["author"], author)]
         return out
 
     return _run_live_list(path, "read comments", body)
@@ -1171,14 +1719,39 @@ def replace_paragraph_text(
     semantics, matching the file layer's keep-first-run-format).
     Paragraphs carrying tracked revisions are refused (accept/reject first,
     or edit the closed file) — replacing part-deleted/part-inserted text
-    live has no faithful semantics. Bare fields and content controls inside
-    the paragraph are deleted explicitly first (Range.Text assignment
-    silently leaves both behind)."""
+    live has no faithful semantics. A paragraph the closed-file route
+    refuses (a content control, also one in a text box, a text box, a
+    simple field, an equation, part of a field over several paragraphs;
+    _closed_route_refusal) is refused here too, read from Word's own XML of
+    it, with the closed route's words. Fields wholly inside the paragraph
+    are deleted explicitly first (Range.Text assignment silently leaves
+    them behind)."""
     return run_live(
         path, "replace paragraph text",
         replace_paragraph_text_body(index, new_text, expect,
                                     verify_text=verify_text),
     )
+
+
+def _closed_route_refusal(paras, index: int) -> str | None:
+    """The closed-file route's refusal of set_paragraph_text, run on Word's
+    own XML of the open paragraph, so the live route refuses exactly where
+    the closed route refuses: a content control anywhere in the paragraph
+    (one in a text box too), a text box holding text, a simple field, an
+    equation, a smart tag, custom XML, tracked deleted or moved text, or a
+    part of a field whose result runs over more than one paragraph.
+    Writing over such a paragraph in Word deleted the text box with its
+    text and any control in it, replaced the equation, or deleted the whole
+    field with the paragraphs it held, and answered ok. None when nothing
+    refuses, or when there is no XML reading (an unproven numbering refuses
+    in _stale_guard first)."""
+    xml = getattr(paras, "xml", None)
+    if xml is None:
+        return None
+    from ..ops.text import _kept_content_refusal, spanning_field_refusal
+
+    p = xml[index]
+    return _kept_content_refusal(p, index) or spanning_field_refusal(paras.body, p, index)
 
 
 def replace_paragraph_text_body(
@@ -1217,32 +1790,37 @@ def replace_paragraph_text_body(
         if has_revisions:
             raise UnsupportedStructure(
                 f"paragraph {index} carries tracked revisions; accept or "
-                "reject them first (accept_revisions/reject_revisions on "
-                "the closed file, or in Word), then retry"
+                "reject them first (word_review resolve_revisions on the closed "
+                "file, or in Word), then retry"
             )
-        # content controls: refuse any that extend beyond the paragraph,
-        # then delete contained ones WITH contents (text assignment leaves
-        # them behind otherwise)
+        # content controls: refuse, as on a closed file. Deleting them with
+        # their contents (as this did) took a bound control out while the
+        # value it showed (a cover page's Title) kept the old text.
         ccs = []
         with contextlib.suppress(Exception):
             ccs = list(rng.ContentControls)
-        for cc in ccs:
-            if cc.Range.Start < rng.Start or cc.Range.End > rng.End:
-                raise UnsupportedStructure(
-                    "a content control extends beyond this paragraph; "
-                    "replacing would destroy content outside it"
-                )
+        if ccs:
+            from ..ops.text import control_refusal
+
+            name = shown = None
+            with contextlib.suppress(Exception):
+                name = (ccs[0].Title or ccs[0].Tag or None)
+            with contextlib.suppress(Exception):
+                shown = ccs[0].Range.Text or None
+            raise UnsupportedStructure(control_refusal(index, name, shown))
+        refusal = _closed_route_refusal(paras, index)
+        if refusal:
+            raise UnsupportedStructure(refusal)
         removed = False
-        for cc in ccs:
-            cc.Delete(True)
-            removed = True
-        # bare fields survive Range.Text writes — delete explicitly
+        # bare fields survive Range.Text writes — delete explicitly. Each
+        # lies wholly inside the paragraph (a field running over more than
+        # one paragraph refused above), so the paragraph stays and only its
+        # range moves.
         with contextlib.suppress(Exception):
             for fld in list(rng.Fields):
                 fld.Delete()
                 removed = True
-        if removed:  # boundaries shifted; re-resolve the paragraph
-            p = _body_paragraphs(doc)[index]
+        if removed:
             rng = doc.Range(
                 p.Range.Start, max(p.Range.Start, p.Range.End - 1)
             )
@@ -1267,7 +1845,7 @@ def insert_paragraphs(
     after_anchor: str | None = None,
     at_end: bool = False,
     track: bool = False,
-    author: str = "Claude",
+    author: str | None = None,
     verify_text: str | None = None,
 ) -> dict:
     return run_live(
@@ -1288,7 +1866,7 @@ def insert_paragraphs_body(
     after_anchor: str | None = None,
     at_end: bool = False,
     track: bool = False,
-    author: str = "Claude",
+    author: str | None = None,
     verify_text: str | None = None,
 ):
     """Session-level body factory; see replace_paragraph_text_body."""
@@ -1346,7 +1924,7 @@ def insert_paragraphs_body(
         insertion = doc.Range(point, point)
         inserted = 0
         for spec in paragraphs:
-            text = spec.get("text", "")
+            text = word_text(spec.get("text", ""))
             check_text_safe(text)
             payload = ("\r" + text) if prefix else (text + "\r")
             rng = insertion.Duplicate
@@ -1380,6 +1958,11 @@ def insert_paragraphs_body(
                 # match the file layer: unstyled inserts are Normal, not the
                 # anchor's style that the split mark inherited
                 styled.Style = doc.Styles(-1)  # wdStyleNormal
+            if spec.get("formatting"):
+                # the item's character formatting was dropped on the
+                # live route (bold/red/20 pt arrived plain) while the call
+                # answered ok; it is applied like the file route applies it.
+                _apply_char_formatting(styled, spec["formatting"])
             insertion.SetRange(rng.End, rng.End)
             inserted += 1
         return _tracked_result(session, track, author, {"inserted": inserted})
@@ -1392,7 +1975,7 @@ def delete_paragraphs(
     start: int,
     end: int | None = None,
     track: bool = False,
-    author: str = "Claude",
+    author: str | None = None,
     verify_start_text: str | None = None,
     verify_end_text: str | None = None,
     expect_start: str | None = None,
@@ -1413,7 +1996,7 @@ def delete_paragraphs_body(
     end: int | None = None,
     *,
     track: bool = False,
-    author: str = "Claude",
+    author: str | None = None,
     verify_start_text: str | None = None,
     verify_end_text: str | None = None,
     expect_start: str | None = None,
@@ -1489,12 +2072,13 @@ def delete_paragraphs_body(
         # Text-assignment, NOT Range.Delete: Delete refuses to remove a
         # paragraph mark that would land the deletion flush against a
         # following table and leaves a stray empty paragraph; assigning ""
-        # removes the same span cleanly.
+        # removes the same span cleanly (verified empirically).
         rng.Text = ""
         # file-mode parity: tracked deletes report deleted_tracked (nothing
         # is removed until the revision is accepted), untracked report deleted
         payload = (
-            {"deleted_tracked": deleted} if track else {"deleted": deleted}
+            {"deleted_tracked": deleted}
+            if getattr(session, "_track_eff", track) else {"deleted": deleted}
         )
         return _tracked_result(session, track, author, payload)
 
@@ -1509,7 +2093,7 @@ def set_cells(
     table_index: int,
     edits: list[dict],
     track: bool = False,
-    author: str = "Claude",
+    author: str | None = None,
 ) -> dict:
     return run_live(
         path, "set cells",
@@ -1522,7 +2106,7 @@ def set_cells_body(
     edits: list[dict],
     *,
     track: bool = False,
-    author: str = "Claude",
+    author: str | None = None,
 ):
     """Session-level body factory; see replace_paragraph_text_body."""
     def body(session):
@@ -1563,11 +2147,11 @@ def set_cells_body(
         for cell, text in targets:
             cell_rng = cell.Range
             cell_rng.SetRange(cell_rng.Start, cell_rng.End - 1)  # drop \x07
-            cell_rng.Text = text
+            cell_rng.Text = word_text(text)
             applied += 1
         return _tracked_result(
             session, track, author,
-            # "cells_written" is the file-mode key; "table" is a
+            # "cells_written" is the file-mode key (L7 parity); "table" is a
             # live-only additive echo of the target
             {"cells_written": applied, "table": table_index},
         )
@@ -1640,13 +2224,10 @@ def format_text_body(
                          "format")
             candidates = [(paras[paragraph_index], paragraph_index)]
         else:
-            candidates = []
-            body_idx = -1
-            for p in doc.Paragraphs:
-                in_table = bool(p.Range.Information(_WD_WITH_IN_TABLE))
-                if not in_table:
-                    body_idx += 1
-                candidates.append((p, None if in_table else body_idx))
+            # every paragraph of the main story, numbered as the file layer
+            # numbers it (None in a table or a block content control)
+            candidates = [(p, number) for _kind, p, number
+                          in _body_paragraphs(doc).rows()]
 
         seen = 0
         for p, idx in candidates:
@@ -1719,7 +2300,7 @@ def insert_at_cursor(path: str, text: str, *, newline: bool = False) -> dict:
                 "the cursor is in a footnote/header/other pane; live cursor "
                 "insert currently supports the main text only"
             )
-        payload = text + ("\r" if newline else "")
+        payload = word_text(text) + ("\r" if newline else "")
         rng = doc.Range(point, point)
         insert_text_chunked(rng, payload)
         return {"inserted_at": point, "chars": len(payload)}
@@ -1785,6 +2366,9 @@ def set_track_changes(path: str, enabled: bool) -> dict:
 
 
 def _apply_char_formatting(rng, fmt: dict):
+    from ..ops.text import check_char_points
+
+    fmt = check_char_points(fmt)  # "14pt" is 14; what is no number of points refuses
     font = rng.Font
     if "bold" in fmt:
         font.Bold = bool(fmt["bold"])
@@ -1832,7 +2416,7 @@ def _apply_char_formatting(rng, fmt: dict):
     # ko-KR and friends map through the LCID table. NOTE: the language
     # properties live on the RANGE, not the Font — Word's Font object has
     # no LanguageID, and assigning one onto a gen_py Font proxy silently
-    # sets a phantom Python attribute.
+    # sets a phantom Python attribute (verified).
     if "language" in fmt:
         rng.LanguageID = _lcid(fmt["language"])
     if "east_asian_language" in fmt:
@@ -1964,9 +2548,12 @@ def set_paragraph_format_body(indices: list[int], formatting: dict,
                     f"paragraph index {idx} out of range "
                     f"({len(paras)} body paragraphs)"
                 )
-            if verify_texts is not None and pos < len(verify_texts):
-                _stale_guard(session, paras, idx, verify_texts[pos],
-                             "set_paragraph_format")
+            # the numbering is proven for every paragraph, as for every
+            # other edit by number; a text selector's paragraph is checked
+            # against the saved file's text as well
+            vt = (verify_texts[pos]
+                  if verify_texts is not None and pos < len(verify_texts) else None)
+            _stale_guard(session, paras, idx, vt, "set_paragraph_format")
             p = paras[idx]
             fmt = p.Format
             keys_set = []

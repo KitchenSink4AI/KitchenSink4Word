@@ -7,7 +7,7 @@ repo already carries the runtime half of that (test_v2_docstring_budget
 checks every tool description, test_v2_envelope checks every refusal hint,
 test_v2_public_copy checks README/docs). What none of them could see is a
 hint that lives in ops/ or com/ and only reaches a user on the failure path
-it belongs to, which is exactly where a sweep once found about a
+it belongs to, which is exactly where a sweep found about a
 hundred em dashes. This guard reads the SOURCE instead of the surface, so a
 string is covered whether or not a test ever triggers it.
 
@@ -23,7 +23,7 @@ SCOPE, stated so the gap is deliberate rather than forgotten:
   where roughly a hundred em dashes still live, and rewriting engineering
   notes is not what the copy rule is for.
 
-The allowlist below is the functional-exclusion list, entry for
+The allowlist below is the mapping's functional-exclusion rule, entry for
 entry: em dashes inside regex patterns and dash-matching data MATCH DASHES
 IN USER DOCUMENTS. They are functionality, not copy, and removing one would
 break citation conversion. Each entry is the exact literal, so a NEW em dash

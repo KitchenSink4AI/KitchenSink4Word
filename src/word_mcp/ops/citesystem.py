@@ -1,4 +1,4 @@
-"""Citation-system detection (API review, item 8).
+"""Citation-system detection.
 
 Word documents can carry citations from several mutually incompatible
 backends: Word's own citation feature (CITATION fields + a b:Sources store in
@@ -19,23 +19,10 @@ from lxml import etree
 
 from ..core.package import DocxPackage, qn
 from .read import body_items, paragraph_text
-from .reffields import _STORY_PARTS, _classify_manager, scan_complex_fields
+from .reffields import classify_instr as _classify_instr
+from .reffields import scan_complex_fields, story_parts
 
 _MANAGERS = ("zotero", "mendeley", "endnote")
-
-
-def _classify_instr(instr: str) -> tuple[str, str] | None:
-    """(system, kind) for a field instruction, covering the reference
-    managers (via reffields) plus Word's native CITATION/BIBLIOGRAPHY."""
-    managed = _classify_manager(instr)
-    if managed is not None:
-        return managed
-    s = " ".join(instr.split())
-    if s.startswith("CITATION"):
-        return ("word_native", "citation")
-    if s.startswith("BIBLIOGRAPHY"):
-        return ("word_native", "bibliography")
-    return None
 
 
 def _count_store_sources(pkg: DocxPackage) -> int:
@@ -79,7 +66,7 @@ def detect_citation_system(pkg: DocxPackage) -> dict:
         entry = counts.setdefault(system, {"citations": 0, "bibliographies": 0})
         entry["citations" if kind == "citation" else "bibliographies"] += 1
 
-    for part in _STORY_PARTS:
+    for part in story_parts(pkg):
         if not pkg.has_part(part):
             continue
         root = pkg.root(part)

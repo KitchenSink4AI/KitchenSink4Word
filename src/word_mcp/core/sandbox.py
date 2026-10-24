@@ -51,6 +51,15 @@ class SandboxViolation(WordMcpError):
 # ------------------------------------------------------------------ parsing
 
 _cache_raw: object = object()  # sentinel: never equal to any env string
+# SERVER-MADE PATHS. The live route resolves a text location against
+# a temp snapshot the server itself creates (server._disk_snapshot_pkg), in
+# the system temp folder. That path is not the caller's: checking it against
+# the caller's allowed roots refused every live edit with a text location
+# whenever KS4W_ALLOWED_ROOTS excluded %TEMP%. A path the server made is
+# exempt for exactly as long as the server holds it (server_made() below),
+# by exact canonical path, never by folder; every caller-supplied path is
+# still checked.
+_SERVER_MADE: set[str] = set()
 _cache_roots: tuple[tuple[str, str], ...] = ()  # (as-given, canonical)
 
 
@@ -158,6 +167,8 @@ def check_path(path: str | os.PathLike, purpose: str = "access") -> str:
     roots = _allowed_roots()
     if not roots:
         return p
+    if _SERVER_MADE and _canonicalize(p) in _SERVER_MADE:
+        return p
 
     if _is_unc(_strip_extended_prefix(p)) and not any(
         _is_unc(canon) for _display, canon in roots
@@ -183,3 +194,23 @@ def check_path(path: str | os.PathLike, purpose: str = "access") -> str:
 
 def _roots_display(roots: tuple[tuple[str, str], ...]) -> str:
     return "; ".join(display for display, _canon in roots)
+
+
+import threading as _threading
+from contextlib import contextmanager as _contextmanager
+
+_SERVER_MADE_LOCK = _threading.Lock()
+
+
+@_contextmanager
+def server_made(path: str | os.PathLike):
+    """Exempt ONE path the server itself created from the caller-path check,
+    for the duration of the block. Exact canonical path only."""
+    canonical = _canonicalize(os.fspath(path))
+    with _SERVER_MADE_LOCK:
+        _SERVER_MADE.add(canonical)
+    try:
+        yield canonical
+    finally:
+        with _SERVER_MADE_LOCK:
+            _SERVER_MADE.discard(canonical)

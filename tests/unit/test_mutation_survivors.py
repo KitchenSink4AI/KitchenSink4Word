@@ -199,7 +199,7 @@ def _lockfile(path: Path, **fields) -> Path:
     return path
 
 
-# ================================================== W-A1  the sandbox gate
+# ================================================== the sandbox gate
 # core/safesave.py:561  check_path(doc_path, "modify document") -> pass
 #
 # The mutation path's own gate. The sibling ppt repo carries this test; this
@@ -249,7 +249,7 @@ class TestWriteLockSandboxGate:
             pass
 
 
-# ============================================ W-A2  staleness, leg by leg
+# ============================================ staleness, leg by leg
 # core/safesave.py:463  `or not _pid_alive(pid)` -> `and`
 # core/safesave.py:465  `or age > LOCK_STALE_SECONDS` -> `and`
 # core/safesave.py:466  `return True` -> `return False`
@@ -302,7 +302,7 @@ class TestStaleLockLegs:
         assert lock.exists(), "a live holder's lockfile was stolen"
 
 
-# ================================== W-A3  _pid_alive must never kill anyone
+# ================================== _pid_alive must never kill anyone
 # core/safesave.py:286  `if sys.platform == "win32":` negated
 #
 # Under the mutant a Windows liveness probe routes to os.kill(pid, 0), which
@@ -352,7 +352,7 @@ class TestPidLivenessNeverKills:
         assert xproc._pid_alive(-1) is False
 
 
-# ============================== W-A4 / W-D2  the "assume alive" fallbacks
+# ============================== the "assume alive" fallbacks
 # core/safesave.py:304 and :308 (and com/xproc.py:181 and :185)
 #   `return True  # assume alive` -> `return False`
 #
@@ -392,7 +392,7 @@ class TestAssumeAliveFallbacks:
         assert module._is_stale(info) is False
 
 
-# ================================ W-A5 / W-D4  PID-recycle detection is on
+# ================================ PID-recycle detection is on
 # core/safesave.py:325, :336, :350 (and com/xproc.py:121)
 #
 # With any of these the function returns None for every real PID, the
@@ -438,7 +438,7 @@ class TestProcessCreateTime:
         assert module._is_stale(info) is True
 
 
-# ============================== W-A6 / W-D3  the non-NTFS lockfile fallback
+# ============================== the non-NTFS lockfile fallback
 # core/safesave.py:433, :438 and com/xproc.py:254
 #
 # Every test runs on NTFS, where the hardlink path always wins, so the
@@ -500,7 +500,7 @@ class TestNonNtfsPublishFallback:
         assert json.loads(lock.read_text())["holder"] == "the winner"
 
 
-# =============================== W-A7  the unreadable-lock timeout branch
+# =============================== the unreadable-lock timeout branch
 # core/safesave.py:504  `elif time.monotonic() > deadline:` negated
 #
 # An unreadable lockfile inside its grace window must refuse once the wait
@@ -552,7 +552,7 @@ class TestUnreadableLockTimeout:
         assert str(lock) in str(exc.value)
 
 
-# =============================== W-A8  the antivirus-retry policy
+# =============================== the antivirus-retry policy
 # core/safesave.py:193 `if not _is_transient(exc):` negated
 # core/safesave.py:184 `or` -> `and`
 # core/safesave.py:96  the _TRANSIENT_WINERRORS membership itself
@@ -618,7 +618,7 @@ class TestTransientRetryPolicy:
         assert safesave._TRANSIENT_WINERRORS == {5, 32, 33}
 
 
-# ================== W-A9  policy constants and the long-name boundary
+# ================== policy constants and the long-name boundary
 # LOCK_STALE_SECONDS, ANCHOR_IDLE_SECONDS, _MAX_FOLDER_NAME, the `<=` at
 # line 115 and the `- 9` truncation arithmetic at line 120.
 #
@@ -739,7 +739,7 @@ class TestMeasuredBoundaries:
         assert safesave.source_doc_for(d) == doc
 
 
-# ================================ W-B1  restore validates what it writes
+# ================================ restore validates what it writes
 # ops/backups.py:175  DocxPackage._validate_payload(payload) -> pass
 #
 # Restore is the one path where a corrupt payload lands on a document the
@@ -804,7 +804,7 @@ class TestRestoreValidatesTheBackup:
         assert "undo" in out
 
 
-# ============ W-B2  the sandbox gate on the file_path branch of list/purge
+# ============ the sandbox gate on the file_path branch of list/purge
 # ops/backups.py:92 and :217  check_path(file_path, ...) -> pass
 #
 # The existing sandbox tests exercise the `directory=` argument, gated by a
@@ -856,7 +856,7 @@ class TestBackupSandboxOnFilePath:
         assert out["document_exists"] is True
 
 
-# ============================ W-B3  purge scope-argument validation
+# ============================ purge scope-argument validation
 # ops/backups.py:222 and :243  raise WordMcpError(...) -> pass
 #
 # Without the refusals these fall through to a None-path crash.
@@ -892,7 +892,7 @@ class TestPurgeArgumentValidation:
         assert out["scope"] == "orphans"
 
 
-# ============================ W-B4  list_backups reports what is really there
+# ============================ list_backups reports what is really there
 # ops/backups.py:119, :127, :202
 #
 # The tool's output SHAPE had assertions; its per-entry truth did not.
@@ -960,7 +960,7 @@ class TestListBackupsTruth:
             bk.restore_backup(str(doc), "anchor")
 
 
-# ============================ W-B5  the post-purge folder cleanup
+# ============================ the post-purge folder cleanup
 # ops/backups.py:284  `and` -> `or`
 
 
@@ -991,7 +991,7 @@ class TestPurgeCleanup:
         assert (d / safesave.PREV_SLOT).exists()
 
 
-# =============================== W-C1  the save gate's part vocabulary
+# =============================== the save gate's part vocabulary
 # core/package.py:230  raise ValidationFailed("output lost [Content_Types].xml")
 #   -> pass
 #
@@ -1043,7 +1043,7 @@ class TestValidatePayloadVocabulary:
             DocxPackage._validate_payload(b"this is not a zip file")
 
 
-# =============================== W-C2  the post-save baseline refresh
+# =============================== the post-save baseline refresh
 # core/package.py:213  `if in_place:` negated
 #
 # After an in-place save the _dirty set must clear and _raw must hold the
@@ -1093,7 +1093,7 @@ class TestBaselineRefreshAfterSave:
         assert b"after" in DocxPackage(doc).raw_part("word/document.xml")
 
 
-# =============================== W-C3  the mark_dirty ordering invariant
+# =============================== the mark_dirty ordering invariant
 # core/package.py:156  raise RuntimeError(...) -> pass
 
 
@@ -1110,7 +1110,7 @@ class TestMarkDirtyOrdering:
         assert "word/document.xml" in pkg._dirty
 
 
-# ================= W-D1 / W-D4 / W-D6  the live-session lock's staleness
+# ================= the live-session lock's staleness
 # com/xproc.py:281 (age -> `and`), :293 (recycled-PID branch), :276 (the
 # missing-pid sentinel)
 
@@ -1178,7 +1178,7 @@ class TestXprocStaleness:
         assert info["ours"] is False
 
 
-# =============================== W-D5  the lock-directory fallback
+# =============================== the lock-directory fallback
 # com/xproc.py:110  `os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()`
 #   -> `and`
 #
@@ -1224,7 +1224,7 @@ class TestLockDirFallback:
 # holder_info could never report this
 # process's own live hold: _is_stale's pid == os.getpid() leg exists for
 # recycled-number detection and is valid only AFTER ownership has been
-# ruled out (its other callers do rule it out first), but holder_info
+# excluded (its other callers do exclude it first), but holder_info
 # probed the raw lock info directly. A lock this process was actively
 # holding read as stale, holder_info returned None, and the "ours" field
 # in its return shape was dead code. The word twin had the identical
@@ -1320,10 +1320,10 @@ class TestCanonicalizationPlumbing:
     @winonly
     def test_a_bare_drive_root_contains_paths_on_that_drive(self):
         assert sandbox._contained("C:", "c:\\") is True
-        assert sandbox._contained("C:", "c:\\users\\x\\doc.docx") is True
+        assert sandbox._contained("C:", "c:\\users\\someone\\doc.docx") is True
 
     def test_a_bare_drive_root_excludes_other_drives(self):
-        assert sandbox._contained("C:", "d:\\users\\x\\doc.docx") is False
+        assert sandbox._contained("C:", "d:\\users\\someone\\doc.docx") is False
 
     def test_the_forward_slash_extended_unc_spelling_is_recognized(self):
         assert sandbox._strip_extended_prefix("//?/UNC/srv/share/f.docx") == (
@@ -1553,9 +1553,13 @@ class TestClosedCodeVocabulary:
         exc = _Declared("nope")
         exc.code = "MADE_UP_CODE"
         out = envelope.refusal(exc)
-        assert out["error"]["hint"] == envelope.HINTS.get(
-            out["error"]["code"], ""
-        )
+        # an engine refusal clamped to BAD_PARAMS
+        # carries no generic hint (a generic hint is worse than none); any
+        # other code still gets its table hint.
+        if out["error"]["code"] == "BAD_PARAMS":
+            assert "hint" not in out["error"]
+        else:
+            assert out["error"]["hint"] == envelope.HINTS.get(out["error"]["code"], "")
 
     def test_every_declared_code_in_the_source_is_closed(self):
         """The five .code assignments in src/ (ops/batch.py, packs.py) must
@@ -1596,6 +1600,8 @@ class TestRefusalPayloadShape:
         assert "matches" not in out["error"]
 
     def test_the_refusal_result_serializes_as_an_error(self):
-        result = envelope.refuse(WordMcpError("plain"))
+        # FAMILY SURFACE: the wire form is envelope.tool_result.
+        result = envelope.tool_result(envelope.refusal(WordMcpError("plain")),
+                                      is_error=True)
         assert result.is_error is True
-        assert result["ok"] is False
+        assert '"ok":false' in result.content[0].text

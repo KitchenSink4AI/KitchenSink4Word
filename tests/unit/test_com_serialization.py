@@ -1,9 +1,10 @@
-"""Live-mode regressions: non-live regression coverage.
+"""v2.0.0 live-mode fix batch.
 
+Non-live regression coverage for the five MUST-FIX items:
 1. COM serialization: lock mechanics, no interleaving under threads, and
    an entry-point audit proving every COM path takes the lock.
 2. Tracked-replace loop: an emulated-COM Word 2016 harness reproduces the
-   failure mechanism (tracked assignment inserts BEFORE the
+   report's failure mechanism (tracked assignment inserts BEFORE the
    deletion markup and the deleted copy stays findable) and proves the
    three-layer fix: revision skip fails closed, resume advances past own
    markup, and tracked mode caps at the pre-edit match count.
@@ -14,7 +15,8 @@
    distinction, and parameter validation.
 6. Name-collision guard and OS-layer dialog detection (synthetic #32770).
 
-The live halves (real Word) are in test_live_concurrency.py, marked live.
+The live halves (real Word) are in test_live_concurrency.py, marked live
+for the next zero-foreign-WINWORD round.
 """
 
 from __future__ import annotations
@@ -278,7 +280,7 @@ def test_bounded_op_timeout_validation():
         sample(timeout="soon")
 
 
-# ------------------------------------ 5b. stage control (PPT 1.3.1, R7-3)
+# ------------------------------------ 5b. stage control (PPT 1.3.1)
 #
 # _COMPLETION_EVENT_FACTORY is the seam. The event below is real, and the
 # worker sets it exactly as in production; what the test decides is WHICH
@@ -325,7 +327,7 @@ class _StagedCompletion:
             action(self)
         elif stage == self.INITIAL_WAIT and self._started is not None:
             # The deadline "expires" only once fn has provably started, so
-            # the worker has already won the start decision (R7-1) and the
+            # the worker has already won the start decision and the
             # stage under test is the grace path, not queue contention.
             # Without this the caller could reach its abandon decision
             # before the new thread reached its start decision.
@@ -435,7 +437,7 @@ def test_a_worker_that_never_completes_gets_the_refusal(monkeypatch):
     assert "The operation was NOT cancelled" in str(exc_info.value)
 
 
-# ------------------------- 5c. queued ghost write (PPT 1.3.1, R7-1)
+# ------------------------- 5c. queued ghost write (PPT 1.3.1)
 #
 # A caller that gives up while its worker is still QUEUED on the COM
 # serialization lock used to get WordBusy and an invitation to retry, while
@@ -479,7 +481,7 @@ def _queued_worker(name):
 
 
 def test_a_call_abandoned_while_queued_never_runs_its_operation():
-    """R7-1(a). The holder keeps the lock past the caller's wait, so the
+    """The holder keeps the lock past the caller's wait, so the
     caller is told the call was abandoned. The proof is what happens
     AFTER the holder releases: the queued worker reaches the front of the
     queue, loses the decision, and exits without ever entering fn."""
@@ -546,7 +548,7 @@ def test_an_abandoned_worker_takes_the_lock_and_still_never_enters_fn():
 
 
 def test_a_retry_after_an_abandoned_call_runs_the_operation_once():
-    """R7-1(c). The refusal invites a retry, so the retry must be the only
+    """The refusal invites a retry, so the retry must be the only
     execution there ever is."""
     calls = []
 
@@ -573,7 +575,7 @@ def test_a_retry_after_an_abandoned_call_runs_the_operation_once():
 def test_a_worker_that_wins_the_start_decision_is_never_told_to_retry(
     monkeypatch,
 ):
-    """R7-1(b). The other side of the same decision: the worker takes the
+    """The other side of the same decision: the worker takes the
     lock and starts fn in the instant before the caller would have
     abandoned it. The caller must then follow the grace path and get the
     worker's own answer, never a queue-contention retry.
@@ -688,7 +690,7 @@ class _FakeRange:
 
 
 class FakeStory(_FakeRange):
-    """Emulates the Word 2016 behavior seen under load: a tracked
+    """Emulates the Word 2016 behavior the stress report hit: a tracked
     Range.Text assignment INSERTS the replacement at the range start and
     keeps the old text findable in the story as a tracked deletion AFTER
     the insertion (so a naive resume point sits right before the deleted

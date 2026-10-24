@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import io
 import json
-import posixpath
 import re
 import zipfile
 from pathlib import Path
@@ -31,9 +30,9 @@ from ..core.errors import (
     ValidationFailed,
     WordMcpError,
 )
-from ..core.package import DocxPackage, qn
+from ..core.package import DocxPackage, qn, resolve_target
 from ..core.sandbox import check_path
-from .media import EMU_PER_INCH, EMU_PER_PT, _next_docpr_id
+from .media import EMU_PER_INCH, EMU_PER_PT, _next_docpr_id, image_width_points
 
 _C = "http://schemas.openxmlformats.org/drawingml/2006/chart"
 _A = "http://schemas.openxmlformats.org/drawingml/2006/main"
@@ -619,7 +618,7 @@ def _build_chart_xml(
 def _next_part_number(pkg: DocxPackage, pattern: str) -> int:
     """Next free N for a part-name pattern with one %d slot."""
     n = 1
-    while pkg.has_part(pattern % n):
+    while pkg.find_part(pattern % n) is not None:  # free ignoring case
         n += 1
     return n
 
@@ -684,7 +683,10 @@ def _check_chart_closure(pkg: DocxPackage, chart_part: str) -> None:
     if pkg.has_part(rels_part):
         for rel in pkg.root(rels_part):
             rels[rel.get("Id")] = rel.get("Target")
-    chart_root = etree.fromstring(pkg.raw_part(chart_part))
+    from ..core import xmlsafe
+
+    chart_root = xmlsafe.fromstring(pkg.raw_part(chart_part), doc=pkg.path.name,
+                                    part=chart_part)
     used = set()
     for el in chart_root.iter():
         for attr, value in el.attrib.items():
@@ -696,13 +698,11 @@ def _check_chart_closure(pkg: DocxPackage, chart_part: str) -> None:
             f"{chart_part} references undefined relationship id(s) "
             f"{sorted(missing)}; document not saved"
         )
-    base = chart_part.rsplit("/", 1)[0]
     for rid, target in rels.items():
-        resolved = posixpath.normpath(posixpath.join(base, target))
-        if not pkg.has_part(resolved):
+        if pkg.target_part(chart_part, target) is None:
             raise ValidationFailed(
-                f"{rels_part} {rid} targets missing part {resolved}; "
-                "document not saved"
+                f"{rels_part} {rid} targets missing part "
+                f"{resolve_target(chart_part, target) or target}; document not saved"
             )
 
 
@@ -800,10 +800,10 @@ def add_chart(
         raise WordMcpError(
             f"alignment must be left, center, or right, got {alignment!r}"
         )
-    if width_pt is not None and width_pt <= 0:
-        raise WordMcpError("width_pt must be positive")
-    if height_pt is not None and height_pt <= 0:
-        raise WordMcpError("height_pt must be positive")
+    if width_pt is not None:
+        width_pt = image_width_points(width_pt)
+    if height_pt is not None:
+        height_pt = image_width_points(height_pt, "height_pt")
 
     parsed = _parse_chart_data(data, chart_type)
     color_list = _normalize_colors(colors, len(parsed["series"]), chart_type)
@@ -868,18 +868,8 @@ def add_chart(
 def _document_charts(pkg: DocxPackage) -> list[dict]:
     """Charts hanging off document.xml, in document order. Each entry:
     index, kind ('chart' | 'chartex'), part (resolved or None), extent."""
-    rels_part = "word/_rels/document.xml.rels"
-    rid_target = {}
-    if pkg.has_part(rels_part):
-        rid_target = {
-            r.get("Id"): r.get("Target") for r in pkg.root(rels_part)
-        }
-
     def resolve(rid: str | None) -> str | None:
-        target = rid_target.get(rid)
-        if not target:
-            return None
-        return posixpath.normpath(posixpath.join("word", target.lstrip("/")))
+        return pkg.rel_name("word/document.xml", rid)
 
     out = []
     for gdata in pkg.root().iter(f"{{{_A}}}graphicData"):
@@ -967,12 +957,10 @@ def _has_embedded_workbook(pkg: DocxPackage, chart_part: str) -> bool:
     rels_part = _rels_part_for(chart_part)
     if not pkg.has_part(rels_part):
         return False
-    base = chart_part.rsplit("/", 1)[0]
     for rel in pkg.root(rels_part):
-        if rel.get("Type") == _PACKAGE_REL:
-            target = posixpath.normpath(posixpath.join(base, rel.get("Target")))
-            if pkg.has_part(target):
-                return True
+        if (rel.get("Type") == _PACKAGE_REL
+                and pkg.target_part(chart_part, rel.get("Target")) is not None):
+            return True
     return False
 
 
@@ -1257,13 +1245,10 @@ def update_chart_data(
     workbook_state = "none"
     rels_part = _rels_part_for(part)
     if pkg.has_part(rels_part):
-        base = part.rsplit("/", 1)[0]
         for rel in pkg.root(rels_part):
             if rel.get("Type") == _PACKAGE_REL:
-                target = posixpath.normpath(
-                    posixpath.join(base, rel.get("Target"))
-                )
-                if pkg.has_part(target):
+                target = pkg.target_part(part, rel.get("Target"))
+                if target is not None:
                     pkg.set_raw_part(target, _build_workbook(parsed))
                     workbook_state = "regenerated"
                 break
@@ -1280,7 +1265,7 @@ def update_chart_data(
 
 # ----------------------------------------------------------- delete (v2 ops)
 #
-# v1 had no chart deletion path (a gap that the
+# v1 had no chart deletion path (a parity gap the
 # delete_element multiplex closes). Additive: nothing above this line
 # changed.
 
@@ -1311,7 +1296,7 @@ def delete_chart(pkg: DocxPackage, chart_index: int) -> dict:
     if not 0 <= chart_index < len(entries):
         raise TargetNotFound(
             f"chart index {chart_index} out of range ({len(entries)} "
-            "charts; see list_charts)"
+            "charts; see list_elements type='charts')"
         )
     kind, chart_el, gdata = entries[chart_index]
     rid = chart_el.get(f"{{{_R_NS}}}id") if chart_el is not None else None
@@ -1332,34 +1317,23 @@ def delete_chart(pkg: DocxPackage, chart_index: int) -> dict:
     rels_part = "word/_rels/document.xml.rels"
     if rid and pkg.has_part(rels_part):
         rels_root = pkg.root(rels_part)
-        target = next(
-            (r.get("Target") for r in rels_root if r.get("Id") == rid), None
-        )
+        chart_part = pkg.rel_name("word/document.xml", rid)
         for r in list(rels_root):
             if r.get("Id") == rid:
                 rels_root.remove(r)
                 pkg.mark_dirty(rels_part)
-        if target:
-            chart_part = posixpath.normpath(
-                posixpath.join("word", target.lstrip("/"))
-            )
 
     removed_parts: list[str] = []
     if chart_part and pkg.has_part(chart_part):
         own_rels = _rels_part_for(chart_part)
-        base = chart_part.rsplit("/", 1)[0]
         satellites: list[str] = []
         if pkg.has_part(own_rels):
             for rel in pkg.root(own_rels):
-                if rel.get("TargetMode") == "External":
+                if (rel.get("TargetMode") or "").lower() == "external":
                     continue
-                t = rel.get("Target") or ""
-                if t.startswith("/"):
-                    satellites.append(posixpath.normpath(t.lstrip("/")))
-                else:
-                    satellites.append(
-                        posixpath.normpath(posixpath.join(base, t))
-                    )
+                sat = pkg.target_part(chart_part, rel.get("Target"))
+                if sat is not None:
+                    satellites.append(sat)
         for name in (own_rels, chart_part):
             if _remove_pkg_part(pkg, name):
                 removed_parts.append(name)
