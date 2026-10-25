@@ -4,7 +4,7 @@
 # kitchensink4word-business, both under packages/) supplies the license
 # policy and the console commands.
 name = "kitchensink4word-core"
-version = "3.0.0"
+version = "3.0.1"
 description = "Edit Word (.docx) files with your AI assistant: 231 actions, a backup before every change, tracked changes, citations, templates and live editing in Word on Windows. Local MCP server for Claude Code, Codex CLI and other MCP clients."
 readme = "README.md"
 license = "AGPL-3.0-only"
@@ -78,8 +78,8 @@ timeout = 120
 # An unarmed timeout is no timeout; refuse to run without the plugin.
 required_plugins = ["pytest-timeout"]
 markers = [
-    "live: needs an interactive Word instance (auto-skipped where Word is unavailable)",
-    "hidden_word: runs on a private hidden Word of the test's own (skipped where Word is not installed)",
+    "live: needs an interactive Word instance (auto-skipped where Word is unavailable; runs only with KS4W_ALLOW_WORD=1)",
+    "hidden_word: runs on a private hidden Word of the test's own (skipped where Word is not installed; runs only with KS4W_ALLOW_WORD=1)",
     "public_copy: release gate on README/site figures; runs only with KS4W_RELEASE_GATE=1",
     "business_sources: needs the Business edition's sources, which the published Community tree does not carry",
 ]

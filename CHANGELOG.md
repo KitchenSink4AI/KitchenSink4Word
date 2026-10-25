@@ -1,5 +1,53 @@
 # Changelog
 
+### 3.0.1
+
+This release fixes a redaction gap and a few results that were reported as done when they were not. No setting changes. A few saved calls answer differently: a redaction that leaves anything behind now answers `REDACTION_INCOMPLETE` instead of ok, a literal target that also occurs inside a longer word asks for `whole_word`, compare signs with your name instead of "Compare", and `get_tracked_changes`, `find_text` and `word_count` return shorter answers by default. Where a saved call can still get the old answer, its item says what to pass.
+
+**Fixed**
+
+- **`redact_text` answers ok only when the saved file is clean.**
+  - **What 3.0.0 did:** it answered ok while it reported `verified_clean: false`, so an assistant that read only `ok` could tell you a document was clean when a match remained. In 3.0.0 matches were left in images' alt text, a watermark, an equation, a chart, a citation source, a content control's name, a bookmark name, a chart's workbook and other capitalizations of the target.
+  - **What 3.0.1 does:** it reads the saved file back and answers ok only when no match of any target remains in the parts it examines, in any capitalization. Otherwise it answers `REDACTION_INCOMPLETE`. The answer says whether the file was changed and saved, gives the snapshot to restore from, how many matches were removed and where the rest are, and asks the assistant not to retry or restore on its own.
+  - **Not covered:** text inside pictures and scanned pages, files of other programs embedded in the document (an OLE object, or a workbook that is not a chart's data), macros and fonts are never examined. The answer lists them under `not_examined`, and the help says so.
+- **Redaction scrubs more of the document.**
+  - **Now removed:** alt text and titles of pictures and charts, the visible name of a content control, watermark text, equation text, the text of classic charts, citation sources, field codes and deleted text that Word splits into pieces, XML comments in the parts it rewrites, and link addresses, including percent-encoded ones.
+  - **Detected and reported but not changed:**
+    - text that rejecting the tracked changes would bring back (resolve the tracked changes first, then redact again);
+    - bookmark names (renaming one would break the references that point to it);
+    - content control tags and the data a control is bound to;
+    - the newer chart types;
+    - a chart's embedded workbook;
+    - the names of the files inside the document, and text in other XML markup.
+  - **When one of those holds a match:** the answer is `REDACTION_INCOMPLETE`, and the hint names the safe next step, such as removing the chart or editing its data with `set_chart_data`.
+- **Redaction never guesses about capitalization or word boundaries.**
+  - **Capitalization:** a literal target removes its exact capitalization. The check after saving looks for every other capitalization, and finding one answers `REDACTION_INCOMPLETE` with the counts. `ignore_case=true` removes every capitalization. `ignore_case=false` keeps to the exact case; the other capitalizations are still reported, and the answer stays `REDACTION_INCOMPLETE` while any remain.
+  - **Word boundaries:** when a literal target also occurs inside a longer word ("Mark" in "Marketing"), the call refuses before changing anything and shows examples, until it says `whole_word=true` (whole words only) or `whole_word=false` (also inside words).
+  - **Regular expressions:** a regular-expression target keeps its own case and boundary rules.
+  - **`validate` with `checks=["redaction"]`** uses the same case rule.
+- **A replacement that contains a target is refused.** `redact_text` refuses a replacement that one of its targets would match, before changing anything. In 3.0.0, "PRJ-4471 (removed)" was accepted as the replacement for "PRJ-4471".
+- **`sort_table` keeps blanks last when sorting down.** With `descending=true`, cells that hold no number came first while the answer said they were sorted last. They now stay last in both directions.
+- **`apply_template` no longer turns a document landscape.** `include_page_geometry` copied the reference's last section to the whole document, so a portrait document became landscape when the reference ended with a landscape section. It now copies the reference's first section. The answer warns when the reference has more than one page setup, and when a section changes orientation.
+- **A vertical merge that shrinks to one row is cleaned up.** Deleting the first row of a two-row vertical merge left a one-row merge, and `sort_table` then refused the table. Deleting rows and columns now removes such a merge, and `sort_table` ignores one if a file already has it.
+- **Cross-references, fields and citations get their spaces.** `insert_cross_reference`, `insert_field` and `insert_citation` now add the space between the inserted text and the text after it. Before, the result read like "Table 2the table".
+- **Captions numbered the way Word saves them are found.** `validate` with the captions check reported a caption missing when Word had saved its number as a simple field. It now reads both forms.
+- **`apply_manuscript_format` finishes when the header holds a field.** A header with a field (a page number or a chapter heading) stopped the whole op, with an error that named an argument the op does not take. The op now leaves that header as it is, applies the rest, and lists the header under `not_applied` with the call that would replace it.
+- **Compare signs with your name.** With no `author`, `com_multi_document` compare now signs its changes with your name instead of "Compare".
+- **`com_refresh_fields` says when Word renamed the last editor.** Word saves the file under its own account name, which can differ from the name the server signs with; the answer now reports the change (`last_modified_by_changed`). The server never changes your Office user name.
+- **Combine signs its changes with your name.** With no `author`, `com_multi_document` combine now signs the differences it finds with your name. Tracked changes already in the revised file keep their authors, and the answer names the authors Word recorded.
+- **`anonymize_for_review` lists the names it did not reach.** After anonymizing, it searches the saved file for the authors' names and lists each place one still appears, such as a header, a comment, a tracked change or a chart. It also says when a part that can hold text could not be read or searched, such as a file embedded from another program; pictures, fonts and macros are not searched. To remove a name for good, use `redact_text`.
+- **Long lists fit in one answer.**
+  - **`get_tracked_changes`:** returns 50 changes at a time, with `limit`, `offset`, the count not shown and a pointer to `get_revision_report` for a summary.
+  - **`find_text`:** returns up to 100 matches (`max_results`) and the count not shown.
+  - **`get_document_view`:** when a document is too large to show whole, the view returns its outline instead. Past 300 headings, that outline lists only the top level and says how many headings it left out.
+  - **`word_count`:** returns the totals unless you ask for `by_section=true`. In 3.0.0 it listed every section by default, which on a long document filled the answer.
+- **Help text.**
+  - `get_document_view` no longer says that stamping anchors is its one change; stamping is `word_edit` `stamp_anchors`. Its help also documents the size limit of the unscoped view.
+  - `manage_backups` names restoring by snapshot label.
+  - `manage_comment` says that comment ids can change when Word saves the file.
+  - `apply_edits` says it makes no tracked changes on a closed file, and names the ops that do.
+  - The `validate` description names the `citation_parity` check correctly.
+
 ### 3.0.0
 
 KitchenSink4Word 3.0 regroups the tool surface into ten tools and makes edits safer to aim, sign and protect. Read the breaking changes first, then [`docs/surface_map.md`](docs/surface_map.md), which lists every 2.2.1 tool beside its replacement.

@@ -78,7 +78,9 @@ def apply_template(
     defaults), theme, fonts, key layout settings, and optionally page
     geometry. Content is untouched; style references are remapped by NAME and
     unmatched styles are preserved by cloning (headings never silently lose
-    their outline level)."""
+    their outline level). Page geometry comes from the reference's first
+    section only; the result carries a warning when the reference has
+    several different page setups or a section here changes orientation."""
     try:
         ref = DocxPackage(reference_path)
     except DocumentNotFound:
@@ -159,23 +161,68 @@ def apply_template(
                 pkg.mark_dirty(part)
     pkg.mark_dirty("word/styles.xml")
 
-    # 6. Page geometry from the reference's final section.
+    # 6. Page geometry from the reference's FIRST section (section 0), to every
+    # section of this document. A reference with several different geometries
+    # (a landscape appendix after portrait pages) is reported, never guessed
+    # at silently; so is every section whose orientation changes.
     geometry = False
+    warnings: list[str] = []
     if include_page_geometry:
-        ref_sect = ref.root().find(f"{qn('w:body')}/{qn('w:sectPr')}")
-        if ref_sect is not None:
-            from .furniture import _sect_prs, _sectpr_get_or_add
+        from .furniture import _sect_prs, _sectpr_get_or_add
 
-            for sp in _sect_prs(pkg):
-                for tag in ("w:pgSz", "w:pgMar", "w:cols", "w:docGrid"):
+        ref_sects = _sect_prs(ref)
+        ref_sect = ref_sects[0] if ref_sects else None
+        if ref_sect is not None:
+            tags = ("w:pgSz", "w:pgMar", "w:cols", "w:docGrid")
+
+            def _sig(sp):
+                return tuple(
+                    tuple(sorted(el.attrib.items())) if el is not None else None
+                    for el in (sp.find(qn(t)) for t in tags)
+                )
+
+            distinct = {_sig(sp) for sp in ref_sects}
+            if len(distinct) > 1:
+                warnings.append(
+                    f"The reference has {len(ref_sects)} sections with "
+                    f"{len(distinct)} different page setups. Only section 0 of "
+                    "the reference was copied, to every section of this document. "
+                    "Use set_section_properties to set the other sections."
+                )
+
+            def _landscape(sp):
+                sz = sp.find(qn("w:pgSz"))
+                if sz is None:
+                    return False
+                if sz.get(qn("w:orient")):
+                    return sz.get(qn("w:orient")) == "landscape"
+                try:
+                    return int(sz.get(qn("w:w"))) > int(sz.get(qn("w:h")))
+                except (TypeError, ValueError):
+                    return False
+
+            targets = _sect_prs(pkg)
+            flipped = [i for i, sp in enumerate(targets)
+                       if _landscape(sp) != _landscape(ref_sect)]
+            for sp in targets:
+                for tag in tags:
                     src_el = ref_sect.find(qn(tag))
                     if src_el is None:
                         continue
                     dst_el = _sectpr_get_or_add(sp, tag.split(":")[1])
+                    if tag == "w:pgSz":
+                        dst_el.attrib.clear()  # a stale orient would contradict the size
                     for k, v in src_el.attrib.items():
                         dst_el.set(k, v)
             geometry = True
             pkg.mark_dirty()
+            if flipped:
+                now = "landscape" if _landscape(ref_sect) else "portrait"
+                warnings.append(
+                    f"Section(s) {flipped} of this document changed orientation "
+                    f"to {now} to match the reference's section 0. Check them, "
+                    "or run again with include_page_geometry=false."
+                )
 
     # 7. Validate: no dangling references remain.
     final_ids = set(_style_maps(pkg)[0])
@@ -188,4 +235,5 @@ def apply_template(
         "styles_cloned": cloned,
         "page_geometry_copied": geometry,
         "dangling_style_refs": dangling,  # should be empty
+        **({"warnings": warnings} if warnings else {}),
     }

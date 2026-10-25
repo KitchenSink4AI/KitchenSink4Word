@@ -552,11 +552,18 @@ def test_business_tool_list_keeps_the_released_figures(monkeypatch):
     app = plan.tools["word_app"]
     assert not set(uf.OPS) & set(app.ops) and app.annotations["openWorldHint"] is False
     assert plan.op_count() == 113
-    # Byte-identical to the tool list before the update ops (a63d571):
-    # 8,945 tokens in process, 9,025 over stdio (scripts/measure_surface.py).
-    assert server._approx_active_tokens(plan) == 8945
+    # The tool list without the update ops. Re-pinned for 3.0.1:
+    # limit/offset on get_tracked_changes, max_results on find_text,
+    # word_count's new default, redact_text's ignore_case and whole_word, and
+    # the compare/combine author text: 8,985 tokens in process, 9,122 over
+    # stdio (scripts/measure_surface.py). Before: 8,945 and 9,082. Then the
+    # redaction wording (NOT CLEAN answer, stop-and-ask hint, the
+    # search_and_replace pointer to redact_text): 9,052 in process, 9,189 over stdio. Then
+    # the final 3.0.1 head (the redaction coverage and the anonymize_for_review re-scan help): 9,049 in
+    # process, 9,186 over stdio.
+    assert server._approx_active_tokens(plan) == 9049
     tools = {n: (t.description, t.input_schema, t.annotations) for n, t in plan.tools.items()}
-    assert hashlib.sha256(json.dumps(tools, sort_keys=True).encode()).hexdigest() ==         "be3fb518bbbda9278a5b6d288409c720f45894c11ce23229002c79405cd341d1"
+    assert hashlib.sha256(json.dumps(tools, sort_keys=True).encode()).hexdigest() ==         "e67c570dab63251dace7e663fd9e51aa80dcdb8d838f168abb3231ee668623a4"
 
 
 def test_instructions_stay_under_the_cap():

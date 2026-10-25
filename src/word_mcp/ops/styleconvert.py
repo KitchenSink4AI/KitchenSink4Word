@@ -2089,6 +2089,29 @@ def apply_manuscript_format(
     applied: list[str] = []
     not_applied: list[str] = []
 
+    def put_header(text: str, what: str, **kw) -> bool:
+        """Write the section-0 header. A header that already holds a field,
+        picture or table (a chapter-title STYLEREF, a page number) is left
+        as it is: the step is listed in not_applied and the rest of the
+        format goes ahead. Replacing such a header deletes what is in it,
+        so that stays a separate, explicit set_header_footer call."""
+        from ..core.errors import WouldRemoveContent
+        from .furniture import _held_plain
+
+        try:
+            set_header_footer(pkg, "header", text, section=0, **kw)
+        except WouldRemoveContent as e:
+            held = (e.details or {}).get("would_remove") or {}
+            not_applied.append(
+                f"{what} not applied: the header already holds "
+                f"{_held_plain(held) if held else 'content besides text'}, and "
+                "writing it would delete that. The header was left as it is. "
+                "To replace the header anyway, call set_header_footer with "
+                "part=header, the text you want and replace_content=true."
+            )
+            return False
+        return True
+
     n_sections = max(len(list_sections(pkg)), 1)
     for s in range(n_sections):
         set_section_properties(
@@ -2153,20 +2176,16 @@ def apply_manuscript_format(
                     )
             if head:
                 head = head.upper()[:50]
-                set_header_footer(
-                    pkg, "header", head, section=0, alignment="left",
-                    include_page_number=True,
-                )
-                if _patch_running_head(pkg, 0):
-                    applied.append(f"running head '{head}' + right page number")
-                else:
-                    applied.append(f"running head '{head}' (page number inline)")
+                if put_header(head, "the running head", alignment="left",
+                              include_page_number=True):
+                    if _patch_running_head(pkg, 0):
+                        applied.append(f"running head '{head}' + right page number")
+                    else:
+                        applied.append(f"running head '{head}' (page number inline)")
         else:
-            set_header_footer(
-                pkg, "header", "", section=0, alignment="right",
-                include_page_number=True,
-            )
-            applied.append("page number top right (student paper: no running head)")
+            if put_header("", "the top-right page number", alignment="right",
+                          include_page_number=True):
+                applied.append("page number top right (student paper: no running head)")
         # a page number already in a footer was
         # kept and nothing said so; APA puts it in the header only.
         if _footer_has_page_number(pkg):
@@ -2187,11 +2206,9 @@ def apply_manuscript_format(
                     "property; confirm"
                 )
         if name:
-            set_header_footer(
-                pkg, "header", f"{name} ", section=0, alignment="right",
-                include_page_number=True,
-            )
-            applied.append(f"MLA header '{name} <page>' top right")
+            if put_header(f"{name} ", "the MLA name and page header",
+                          alignment="right", include_page_number=True):
+                applied.append(f"MLA header '{name} <page>' top right")
         else:
             not_applied.append(
                 "MLA name/page header skipped: no author_last_name given and "

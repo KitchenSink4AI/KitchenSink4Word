@@ -104,10 +104,13 @@ Points = Annotated[float, BeforeValidator(points_arg)]
 #: nothing in the tool list (the per-op schemas are not part of it).
 Author = Annotated[str | None, Field(description=HOW_TO_SIGN)]
 
-#: compare's `author` names the label its tracked changes carry.
-CompareAuthor = Annotated[str, Field(description=(
-    'The label on the changes compare makes (default "Compare"). Pass '
-    f'author="assistant" to label them "{ASSISTANT_LABEL}".'))]
+#: compare's and combine's `author` names the label on the changes they sign.
+CompareAuthor = Annotated[str | None, Field(description=(
+    "The label on the changes compare makes, and on the differences combine finds that "
+    "no reviewer had tracked. Leave it out to use the user's own name, the same one "
+    "every other edit signs with. "
+    f'Pass author="assistant" to label them "{ASSISTANT_LABEL}". '
+    "Revisions that already carry an author keep it."))]
 
 #: The `author` of an op that only FINDS what people signed (get_comments,
 #: get_tracked_changes, resolve_revisions): a filter, not a signature.

@@ -83,6 +83,9 @@ SITE_EXEMPT = {
                                           "deleted in the same call, never an output",
     ("ops/backups.py", "restore_backup"): "the restore's temp copy inside the slot folder; the "
                                           "commit precedes its placement onto the document",
+    ("com/bridge.py", "combine_documents"): "removes the private copy of the revised file "
+                                             "that Word combined (the user's files are never "
+                                             "written); cleanup, never an output",
     ("com/bridge.py", "_drain_on_exit"): "removes the temp .ks4w-merge-* work folder of a merge "
                                          "the exit drain ended; server-exit cleanup "
                                          "of a server-made temp folder, never a caller output",

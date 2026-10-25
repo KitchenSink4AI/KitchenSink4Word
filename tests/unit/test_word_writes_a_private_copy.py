@@ -277,7 +277,7 @@ def test_a_refresh_waits_for_a_writer_holding_the_lock_and_both_changes_land(out
     assert s1["a"] and not s1["a"]["is_error"], s1
     assert s1["a_waited_for_b"], "the refresh ran while another writer held the lock"
     assert "From B." in s1["text"], s1
-    assert "Exhibit1" in s1["text"] and "99" not in s1["text"], s1["text"]
+    assert "Exhibit 1" in s1["text"] and "99" not in s1["text"], s1["text"]
 
 
 def test_an_edit_during_the_refresh_waits_and_applies_on_top(outcome):
@@ -290,7 +290,7 @@ def test_an_edit_during_the_refresh_waits_and_applies_on_top(outcome):
     assert not s2["b"]["payload"].get("live"), "the edit went into the hidden Word"
     assert s2["b"]["payload"].get("saved"), s2["b"]
     assert "During Word." in s2["text"], s2
-    assert "Exhibit1" in s2["text"] and "99" not in s2["text"], s2["text"]
+    assert "Exhibit 1" in s2["text"] and "99" not in s2["text"], s2["text"]
 
 
 def test_a_refresh_keeps_the_file_identity_and_backs_up_first(outcome):
@@ -298,7 +298,7 @@ def test_a_refresh_keeps_the_file_identity_and_backs_up_first(outcome):
     assert not s3["r"]["is_error"], s3["r"]
     assert s3["identity_kept"], (s3["before"], s3["after"])
     assert s3["backed_up"], "no backup of the document as it was"
-    assert "Exhibit1" in s3["text"], s3["text"]
+    assert "Exhibit 1" in s3["text"], s3["text"]
 
 
 @pytest.mark.parametrize("label", ["s4_merge", "s5_compare", "s6_combine", "s7_password", "s8_pdf"])

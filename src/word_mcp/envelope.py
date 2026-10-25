@@ -81,7 +81,8 @@ CODE_MAP: tuple[tuple[type[BaseException], str], ...] = (
 CATCHABLE = tuple(t for t, _ in CODE_MAP)
 
 #: The closed code vocabulary. NOT_AVAILABLE, TIMEOUT, INTERNAL_ERROR and
-#: LIMIT_EXCEEDED are the family surface's additions.
+#: LIMIT_EXCEEDED are the family surface's additions; REDACTION_INCOMPLETE
+#: is 3.0.1's.
 CLOSED_CODES = frozenset({
     "AMBIGUOUS_LOCATION", "NOT_FOUND", "DOCUMENT_LOCKED", "APP_NOT_RUNNING",
     "APP_BUSY", "APP_BLOCKED", "PROTECTED_VIEW", "VALIDATION_FAILED",
@@ -89,6 +90,9 @@ CLOSED_CODES = frozenset({
     "CONFLICT", "BAD_PARAMS",
     "NOT_AVAILABLE", "TIMEOUT", "INTERNAL_ERROR", "LIMIT_EXCEEDED",
     "PROTECTED", "GUARD_TRIPPED",
+    # redact_text: the saved file still holds a target (ops/redaction.finish).
+    # The one code whose refusal may follow a save: error.file_state says so.
+    "REDACTION_INCOMPLETE",
 })
 
 #: The shipped hints (the released server's English; the only addition
@@ -130,6 +134,10 @@ _SHIPPED_HINTS: dict[str, str] = {
     ),
     "APP_BLOCKED": "Word is not answering; wait or restart it",
     "PROTECTED_VIEW": "click Enable Editing in Word first",
+    "REDACTION_INCOMPLETE": (
+        "The redaction left text in the file, so it is not confirmed clean. error.file_state "
+        "says whether the file was changed and saved; error.remaining says what is left. Tell "
+        "the user, and do not retry or restore a backup without asking."),
 }
 
 

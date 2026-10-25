@@ -87,6 +87,7 @@ def test_943_save_and_close_never_uninitialize_the_callers_com():
         assert "CoUninitialize" not in calls, name
 
 
+@pytest.mark.hidden_word
 def test_943_com_word_status_reports_the_live_lock(tmp_path):
     import hidden_word as hw
     h = fh.start()

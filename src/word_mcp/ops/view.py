@@ -68,6 +68,11 @@ _DETAILS = ("structure", "text", "full")
 #: size instead. 30k passes articles and single chapters whole and guards
 #: the multi-chapter documents that would swamp an agent's context.
 VIEW_GUARD_TOKENS = 30_000
+#: A guarded outline with more headings than this lists only the top
+#: heading level (each line counting the sections under it), because an
+#: outline line costs about 25 tokens and a 1,000-heading document's whole
+#: outline would be the next thing to swamp an agent.
+OUTLINE_COLLAPSE_HEADINGS = 300
 _NOTES_MODES = ("refs", "inline")
 
 _SUFFIX_SHORT = 4
@@ -460,16 +465,40 @@ def _size_guard(lines: list[str], entries: list[dict], p_anchor: dict, name: str
             preamble += len(line) + 1
         else:
             current[1] += len(line) + 1
+    left_out = 0
+    collapsed_to = None
+    if len(sizes) > OUTLINE_COLLAPSE_HEADINGS:
+        # only the shallowest level, each line carrying the size of the
+        # sections beneath it
+        collapsed_to = min(e["level"] for e, _ in sizes)
+        top: list[list] = []
+        for e, chars in sizes:
+            if e["level"] == collapsed_to or not top:
+                top.append([e, chars])
+            else:
+                top[-1][1] += chars
+        left_out = len(sizes) - len(top)
+        sizes = top
     out_lines = [f"# {name} (outline only, anchors={mode})",
                  f"This view would be about {total:,} tokens, more than {VIEW_GUARD_TOKENS:,}, "
                  "so only the outline is shown. Pass scope {\"outline\": \"<path>\"} for one "
                  "section, or scope {\"paragraphs\": {\"start\": 0}} for everything."]
+    if collapsed_to is not None:
+        out_lines.append(
+            f"The document has {len(sizes) + left_out:,} headings, so this outline lists only the "
+            f"level-{collapsed_to} headings ({len(sizes):,}) and leaves out {left_out:,} "
+            "lower-level headings; scope {\"outline\": \"<path>\"} on a listed heading shows its "
+            "section with every heading under it.")
     for e, chars in sizes:
         out_lines.append(f"[{p_anchor[e['paragraph_index']]}] {e['path']} {e['text']} "
                          f"(~{round(chars / 4):,} tokens)")
-    return {"view": "\n".join(out_lines), "blocks": len(sizes), "anchor_mode": mode,
-            "detail": "outline", "too_large": True, "approx_tokens": total,
-            "note": f"~{total:,} tokens; pass scope: {{\"outline\": \"{sizes[0][0]['path'] if sizes else '1'}\"}}"}
+    out = {"view": "\n".join(out_lines), "blocks": len(sizes), "anchor_mode": mode,
+           "detail": "outline", "too_large": True, "approx_tokens": total,
+           "note": f"~{total:,} tokens; pass scope: {{\"outline\": \"{sizes[0][0]['path'] if sizes else '1'}\"}}"}
+    if collapsed_to is not None:
+        out["outline_collapsed"] = {"level": collapsed_to, "shown": len(sizes),
+                                    "headings_left_out": left_out}
+    return out
 
 
 def get_document_view(
@@ -534,8 +563,8 @@ def get_document_view(
         lines.append(
             f"CAUTION: {volatile_count} of {total} anchors are VOLATILE "
             "(no w14:paraId); they change with any edit. Re-view after "
-            "each batch, or pass stamp_anchors=true once (a mutation) to "
-            "make them durable."
+            "each batch, or run word_edit stamp_anchors once (a mutation) "
+            "to make them durable."
         )
     if scope is None and detail != "structure" and entries:
         lines.append(

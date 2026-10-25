@@ -42,7 +42,7 @@ class WordWouldStart(AssertionError):
 @pytest.fixture
 def no_word(monkeypatch):
     @contextlib.contextmanager
-    def guard():
+    def guard(*_a, **_k):
         raise WordWouldStart("a hidden Word was about to start")
         yield  # pragma: no cover
     monkeypatch.setattr(bridge, "_word", guard)

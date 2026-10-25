@@ -131,7 +131,8 @@ def _op(fn):
 # ------------------------------------------------------------ edit plumbing
 
 
-def _edit(file_path: str, fn, *, backup: bool = True, snapshot_op: str | None = None) -> dict:
+def _edit(file_path: str, fn, *, backup: bool = True, snapshot_op: str | None = None,
+          after_save=None) -> dict:
     from .core.safesave import write_lock
 
     # Serialize the full read-modify-validate-save cycle per file: concurrent
@@ -141,6 +142,9 @@ def _edit(file_path: str, fn, *, backup: bool = True, snapshot_op: str | None = 
         pkg = DocxPackage(file_path)
         result = fn(pkg)
         saved = pkg.save(do_backup=backup, snapshot=snapshot_op)
+        if after_save is not None:
+            # still under the lock: a check of the file as saved (redact_text)
+            after_save(pkg, result)
     if pkg.last_save_skipped:
         # nothing changed, so nothing was written or rotated.
         result["unchanged"] = True
@@ -969,8 +973,10 @@ def manage_backups(
     action='list': slot files with sizes and mtimes, legacy *.bak-* files,
     and orphaned slot folders whose source document is gone; give file_path
     for one document or directory for a folder. action='restore': overwrite
-    file_path with a backup; source is 'prev', 'anchor', or a legacy *.bak-*
-    path. The current content goes into prev once the restore is in place,
+    file_path with a backup; source is 'prev', 'anchor', the label of an
+    automatic snapshot (the "pre-<op> <time>" labels action='list' shows
+    under snapshots), or a legacy *.bak-* path. The current content goes
+    into prev once the restore is in place,
     so a restore is itself undoable; the payload is validated before the
     atomic replace, and
     documents open in Word are refused. action='purge': delete backups;
@@ -1262,6 +1268,36 @@ def _style_ids(file_path: str, entries):
     return entries
 
 
+def _find_text_hint(not_shown: int) -> str:
+    return (
+        f"{not_shown} more matches not shown: narrow the query, or pass a "
+        "larger max_results."
+    )
+
+
+def _cap_matches(found, cap: int):
+    """find_text's list cut to cap matches. An answer that fits comes back
+    exactly as it was; a cut one is {result, total, not_shown, hint}. The
+    live route marks its own 500-match cut with a trailing {truncated}
+    entry; that entry is not a match and is not counted."""
+    if not isinstance(found, list):
+        return found
+    sentinel = [m for m in found[-1:] if isinstance(m, dict) and m.get("truncated")]
+    matches = found[:-1] if sentinel else found
+    if len(matches) <= cap:
+        return found
+    out = {
+        "result": matches[:cap],
+        "total": len(matches),
+        "not_shown": len(matches) - cap,
+        "hint": _find_text_hint(len(matches) - cap),
+    }
+    if sentinel:
+        out["total_at_least"] = True
+        out["note"] = sentinel[0].get("note")
+    return out
+
+
 @_op
 def find_text(
     file_path: str,
@@ -1272,17 +1308,28 @@ def find_text(
     formatting: dict | None = None,
     scope: str = "body",
     live: Live = "auto",
+    max_results: int | None = None,
 ) -> list | dict:
     """Find text in paragraphs and table cells; returns locations plus
-    context. include_textboxes=True also searches text-box content as
-    labeled matches; file-mode only. Pass formatting={...} (bold, font,
-    size_pt, color, ...) to search by EFFECTIVE formatting: resolved
-    through run, style chain, and defaults; query=None returns every
-    formatted stretch; scope 'body' or 'all'; file-mode, no regex. Plain
-    queries search open documents live (same shape, 500-match cap).
-    Read-only. To read a known range, use get_text.
+    context. Returns the first 100 matches; max_results sets another
+    number, and a cut answer carries total and not_shown. include_textboxes
+    =True also searches text boxes; file-mode only. formatting={bold, font,
+    size_pt, color, ...} searches by EFFECTIVE formatting (run, style chain,
+    defaults); query=None returns every formatted stretch; scope 'body' or
+    'all'; file-mode, no regex.
+    Read-only. For a known range, use get_text.
     """
     from .com import live_ops as _lo
+
+    if max_results is not None and (
+        isinstance(max_results, bool) or not isinstance(max_results, int)
+        or max_results < 1
+    ):
+        raise WordMcpError(
+            f"max_results must be a whole number of matches at or above 1, "
+            f"got {max_results!r}"
+        )
+    cap = FIND_TEXT_PAGE if max_results is None else max_results
 
     if formatting is not None:
         if regex:
@@ -1300,9 +1347,15 @@ def find_text(
                 "formatting mode is file-mode only; close the document in "
                 "Word first"
             )
-        return _sf.find_formatted(
+        found = _sf.find_formatted(
             DocxPackage(file_path), query, formatting=formatting, scope=scope
         )
+        shown = found.get("matches")
+        if isinstance(shown, list) and len(shown) > cap:
+            found["matches"] = shown[:cap]
+            found["not_shown"] = len(shown) - cap
+            found["hint"] = _find_text_hint(len(shown) - cap)
+        return found
     if query is None:
         raise WordMcpError(
             "query is required (it is optional only with formatting={...})"
@@ -1317,13 +1370,17 @@ def find_text(
             )
         return _lo.find_text(file_path, query, regex, context_chars)
 
-    return _route_live(
-        live,
-        lambda: _rd.find_text(
-            DocxPackage(file_path), query, regex=regex,
-            context_chars=context_chars, include_textboxes=include_textboxes,
+    return _cap_matches(
+        _route_live(
+            live,
+            lambda: _rd.find_text(
+                DocxPackage(file_path), query, regex=regex,
+                context_chars=context_chars,
+                include_textboxes=include_textboxes,
+            ),
+            _live_call,
         ),
-        _live_call,
+        cap,
     )
 
 
@@ -1412,17 +1469,18 @@ _STYLE_TYPES = ("paragraph", "character", "table", "numbering")
 @_op
 def word_count(
     file_path: str,
-    by_section: bool = True,
+    by_section: bool = False,
     exclusions: list[str] | None = None,
     live: Live = "auto",
 ) -> dict:
-    """Count words, characters, and paragraphs, total and per heading section.
-    Documents open in Word are counted live via Word's own statistics
-    engine; file mode counts whitespace tokens, so the two can differ
-    slightly. Pass exclusions=[...] (references, captions, footnotes,
-    endnotes, block_quotes, tables, headings, front_matter, abstract) for
-    the number a journal wants: returns total, per-zone excluded breakdown,
-    and the included count; exclusions mode is file-mode only. Read-only.
+    """Count words, characters, and paragraphs; totals only unless
+    by_section=true, which adds a count under each heading (one entry per
+    heading, so long for a manuscript). Documents open in Word are counted
+    live via Word's own statistics engine; file mode counts whitespace
+    tokens, so the two can differ slightly. exclusions=[...] (references,
+    captions, footnotes, endnotes, block_quotes, tables, headings,
+    front_matter, abstract) gives the journal's number: total, excluded
+    per zone, included; file-mode only. Read-only.
     """
     from .com import live_ops as _lo
 
@@ -1435,11 +1493,16 @@ def word_count(
         return _jc.word_count_with_exclusions(
             DocxPackage(file_path), exclude=tuple(exclusions)
         )
-    return _route_live(
+    out = _route_live(
         live,
         lambda: _st.word_count(DocxPackage(file_path), by_section=by_section),
         lambda: _lo.word_count(file_path, by_section=by_section),
     )
+    if not by_section and isinstance(out, dict) and "sections" not in out:
+        out["sections_note"] = (
+            "totals only; pass by_section=true for a count under each heading"
+        )
+    return out
 
 
 @_op
@@ -1730,8 +1793,9 @@ def _check_redaction(pkg, opts):
             "checks=['redaction'] requires options.redaction.targets: "
             "[{find | pattern...}] to re-scan for"
         )
-    _opts_keys("redaction", opts, {"targets"})
-    return _rx.verify_redaction(pkg, targets)
+    _opts_keys("redaction", opts, {"targets", "ignore_case", "whole_word"})
+    return _rx.verify_redaction(pkg, targets, ignore_case=opts.get("ignore_case"),
+                                whole_word=opts.get("whole_word"))
 
 
 def _dt_passed(f: dict) -> bool:
@@ -1797,7 +1861,7 @@ def validate(
     (Zotero/EndNote/Mendeley/Word field integrity), image_resolution (effective
     print DPI; options.image_resolution.min_dpi, default 300), accessibility
     (headings, alt text, table headers, contrast, title, link text),
-    redaction (options.redaction.targets re-scanned across every XML part).
+    redaction (options.redaction.targets; clean as redact_text's help defines).
     Returns {passed, results: {check: {passed, findings}}}, each check's
     v1 findings shape kept; passed=false means findings, not a failed
     call. Read-only, always: repairs live in
@@ -2765,11 +2829,12 @@ def get_document_view(
     refs with an author legend). include: {"tables": false} to skip
     tables, {"notes": "inline"} to append footnote/endnote text.
     Documents without paraIds get VOLATILE anchors (flagged in the
-    header) that change with any edit; stamp_anchors=true writes real
-    paraIds so anchors become durable. Stamping is the ONE mutation this
-    tool can make and runs only when explicitly requested, with the
-    normal backup and validated save; plain reads never modify the file.
-    A document open in Word is read from its last saved state.
+    header) that change with any edit; word_edit stamp_anchors writes real
+    paraIds so anchors become durable. This read never modifies the file.
+    SIZE GUARD: over about 30,000 tokens a whole-document view returns
+    the outline only (too_large: true) with section sizes; past 300
+    headings, the top level and the count cut. Scope to read
+    the text. A document open in Word is read from its last saved state.
     To locate a string, use find_text; to enumerate collections, use
     list_elements.
     """
@@ -2841,9 +2906,9 @@ def apply_edits(
     (omitted = every match); set_text {anchor, text};
     insert {location, markdown} (headings, paragraphs, lists and pipe
     tables become real structures); delete {anchor or anchors};
-    move {anchor or anchors, location, allow_cross_section?} (verbatim
-    relocation, file mode only; refuses a paragraph holding a section
-    break, and a landing in another section unless allowed); set_style
+    move {anchor or anchors, location, allow_cross_section?} (verbatim,
+    file mode only; refuses a paragraph holding a section break, and a
+    landing in another section unless allowed); set_style
     {anchor, style}; format {anchor, formatting, find?, occurrence?} (no
     find = whole paragraph, mark included; find alone = every match);
     set_paragraph_format {anchor,
@@ -2851,13 +2916,12 @@ def apply_edits(
     set_cell {anchor: "t:hex:rNcN", text}. The whole batch validates BEFORE
     anything mutates, against BATCH-START text; one stale anchor refuses it
     all (STALE_ANCHOR lists the failed ops). changed carries per-op results
-    plus fresh anchors for inserted paragraphs. Ops run in order; keep
-    deletes last. File mode applies edits directly (a document tracking
-    changes gets a warning, not revisions), with auto-backup and an atomic
-    validated save. On a document open in Word the batch is ONE undo step,
-    rolled back on mid-batch failure, and Word records it as tracked
-    changes when Track Changes is on; markdown lists/tables and move are
-    file mode only.
+    and fresh anchors. Ops run in order; keep deletes last. File mode
+    applies edits directly (auto-backup, atomic validated save) and makes
+    no tracked changes: for tracked edits use search_and_replace,
+    insert_paragraphs or delete_paragraphs with track=true. On a document
+    open in Word the batch is ONE undo step, rolled back on failure, and
+    Word records it as tracked changes when Track Changes is on; markdown lists/tables and move are file mode only.
     """
     if atomic is not True:
         raise WordMcpError(
@@ -4383,9 +4447,12 @@ def manage_comment(
     thread resolved, or reopens it with done=False. action='delete' removes
     a comment, its replies, and all body markers. Every action except add
     addresses by comment_id. Read threads with get_comments; comment_report
-    builds the full reviewer matrix. Auto-backup: prev/anchor slots in
-    .ks4w-backups (backup=False skips rotation only); atomic validated
-    save. Refuses documents open in Word.
+    builds the full reviewer matrix. Comment ids are not durable: they
+    can change when Word saves the document, so read them again with
+    get_comments before replying to, resolving or deleting a comment
+    after Word has saved the file.
+    Auto-backup: prev/anchor slots in .ks4w-backups (backup=False skips
+    rotation only); atomic validated save. Refuses documents open in Word.
     """
     actions = ("add", "reply", "resolve", "delete")
     if action not in actions:
@@ -4469,15 +4536,55 @@ def comment_report(files: list[str], include_resolved: bool = True) -> dict:
     return _rc.comment_report_multi(files)
 
 
+#: How many tracked changes get_tracked_changes returns when limit is left
+#: out. 50 entries are about 8,000 characters; the whole list of a
+#: manuscript with hundreds of revisions was past a client's own output cap.
+TRACKED_CHANGES_PAGE = 50
+
+#: How many matches find_text returns when max_results is left out.
+FIND_TEXT_PAGE = 100
+
+
 @_op
-def get_tracked_changes(file_path: str, author: AuthorFilter = None) -> list:
-    """Every tracked change: type (insertion, deletion, move, format change),
+def get_tracked_changes(
+    file_path: str,
+    author: AuthorFilter = None,
+    limit: int | None = None,
+    offset: int = 0,
+) -> list | dict:
+    """The tracked changes: type (insertion, deletion, move, format change),
     author, date, the affected text, and paragraph location. Filter by
-    author to see one reviewer's edits. Use resolve_revisions to accept or
-    reject, and get_revision_report for the aggregate summary or per-author
-    analytics. Read-only.
+    author to see one reviewer's edits. Returns the first 50; limit sets
+    another page size and offset skips changes. A list that did not all fit
+    comes back with total, not_shown and next_offset (the offset that
+    continues it). To count or summarize without listing every change, use
+    get_revision_report. Use resolve_revisions to accept or reject.
+    Read-only.
     """
-    return _rd.get_tracked_changes(DocxPackage(file_path), author=author)
+    from .core.budget import normalize_window
+
+    limit, offset = normalize_window(limit, offset, what="tracked changes")
+    found = _rd.get_tracked_changes(DocxPackage(file_path), author=author)
+    size = TRACKED_CHANGES_PAGE if limit is None else limit
+    page = found[offset:offset + size]
+    not_shown = max(0, len(found) - offset - len(page))
+    if not offset and not not_shown:
+        return page  # all of it: the shape every earlier version returned
+    out: dict = {
+        "result": page,
+        "total": len(found),
+        "offset": offset,
+        "not_shown": not_shown,
+        "next_offset": offset + len(page) if not_shown else None,
+    }
+    if not_shown:
+        out["hint"] = (
+            f"{not_shown} more tracked changes not shown: pass offset="
+            f"{offset + len(page)} for the next page, or a larger limit. "
+            "For counts by author and type without the list, use "
+            "get_revision_report."
+        )
+    return out
 
 
 @_op
@@ -4623,24 +4730,45 @@ def redact_text(
     targets: list[dict],
     replacement: str = "[REDACTED]",
     scope: str = "all",
+    ignore_case: bool | None = None,
+    whole_word: bool | None = None,
     backup: bool = True,
 ) -> dict:
-    """Permanently REMOVE matched text; characters are replaced in the XML,
-    not hidden. targets: [{find, regex?}], safe across fragmented runs.
-    Scrubs the scope (body | headers | footnotes | all) plus, always:
-    comments, properties, hyperlinks, field code/results, tracked-change
-    deletions. Reports per-class counts and verified_clean. Irreversible;
-    the prev backup slot is the undo. Auto-backup: prev/anchor slots in
-    .ks4w-backups (backup=False skips rotation only); atomic validated
-    save. Refuses documents open in Word.
+    """Permanently remove matched text, then re-read the saved file.
+    ok:true means no target in any capitalization remains in any text or XML
+    this tool reads, chart workbooks included. Anything left answers
+    REDACTION_INCOMPLETE: error.file_state says whether the file changed,
+    error.remaining what is left; tell the user and change nothing more until
+    they answer (no retry, restore or edit). Literal targets remove exact case
+    by default; ignore_case:true removes every capitalization (Unicode
+    fold). A literal inside a longer word (Mark in Marketing) refuses until
+    the user says whether whole_word is true or false; never choose it
+    yourself. Regex targets keep their own case and boundaries. Removes text in
+    the body, headers, footers, notes, comments, properties, hyperlinks,
+    fields, tracked deletions, alt text, control titles, watermarks,
+    equations, chart text and citation sources. Reports but never changes
+    bookmark names, control tags and bound data, chartEx charts and chart
+    workbooks. Never examines images, scans or other embedded objects. A
+    replacement that matches a target is refused: ask the user; never bypass
+    it with search_and_replace. Not guaranteed: tell the user to check
+    anything sensitive before sharing. For blind review use
+    anonymize_for_review. Auto-backup; atomic validated save; refuses
+    documents open in Word.
     """
-    return _edit(
+    verified: dict = {}
+
+    def check_saved(pkg, result):
+        verified["v"] = _rx.verify_saved(file_path, result)
+
+    result = _edit(
         file_path,
         lambda pkg: _rx.redact_text(
-            pkg, targets, replacement=replacement, scope=scope
+            pkg, targets, replacement=replacement, scope=scope,
+            ignore_case=ignore_case, whole_word=whole_word, verify=False,
         ),
-        backup=backup, snapshot_op="redact_text",
+        backup=backup, snapshot_op="redact_text", after_save=check_saved,
     )
+    return _rx.finish(result, verified.get("v"), file_path)
 
 
 @_op
@@ -4651,23 +4779,29 @@ def anonymize_for_review(
     mapping_path: str | None = None,
     backup: bool = True,
 ) -> dict:
-    """Heuristic: review the flagged items rather than trusting
-    silently. Anonymize a manuscript for double-blind review, reversibly:
-    masks the named authors' self-citations, rewrites their reference
-    entries, and scrubs identifying metadata. Prose that identifies the
-    author is FLAGGED, never auto-edited. Writes a reversal mapping JSON
-    for deanonymize_document; KEEP IT PRIVATE. Auto-backup: prev/anchor
-    slots in .ks4w-backups (backup=False skips rotation only); atomic
-    validated save. Refuses documents open in Word.
+    """Heuristic: anonymize a manuscript for blind review, reversibly: masks the
+    named authors' self-citations and reference entries, scrubs identifying
+    metadata, and FLAGS identifying prose without editing it. Then searches
+    the saved file for the names: names_remaining and remaining_mentions say
+    where one is left; tell the user. Not guaranteed: check before
+    submitting; to remove a name for good use redact_text. Writes a private
+    reversal mapping JSON (deanonymize_document). Auto-backup; refuses
+    documents open in Word.
     """
-    return _edit(
+    found: dict = {}
+
+    def search_saved(pkg, result):
+        found["v"] = _an.rescan_saved(file_path, author_names)
+
+    result = _edit(
         file_path,
         lambda pkg: _an.anonymize_for_review(
             pkg, author_names, replacement=replacement,
             mapping_path=mapping_path,
         ),
-        backup=backup, snapshot_op="anonymize_for_review",
+        backup=backup, snapshot_op="anonymize_for_review", after_save=search_saved,
     )
+    return _an.add_rescan(result, found.get("v"))
 
 
 @_op
@@ -5604,6 +5738,8 @@ def apply_template(
     fonts, layout settings, optionally page geometry. This is also the
     import-styles-from-another-document tool: style definitions are
     remapped by name, unmatched styles preserved, content untouched.
+    Page geometry is the reference's first section; a warning names mixed
+    setups and any orientation change.
     Auto-backup: prev/anchor slots in .ks4w-backups (backup=False skips
     rotation only); atomic validated save. Refuses documents open in Word.
     """
@@ -5748,12 +5884,13 @@ def apply_manuscript_format(
     author_last_name: str | None = None,
     backup: bool = True,
 ) -> dict:
-    """Apply a style's page-level manuscript conventions where publicly
+    """Apply a style's manuscript conventions where publicly
     well-defined: apa7 (= apa7-student), apa7-professional (adds the
     running head), mla9 (surname + page header), chicago17 (= turabian).
-    All set a hanging indent on a found reference list. Contested choices
-    are NOT applied, itemized in not_applied; IEEE/Vancouver/ASA/Harvard
-    are journal-specific and refused. Auto-backup: prev/anchor slots in
+    All hang-indent a found reference list. Contested choices and a header
+    holding a field are NOT applied, itemized in not_applied;
+    IEEE/Vancouver/ASA/Harvard are journal-specific and refused.
+    Auto-backup: prev/anchor slots in
     .ks4w-backups (backup=False skips rotation only); atomic validated
     save. Refuses documents open in Word.
     """
@@ -5927,13 +6064,13 @@ def com_word_status() -> dict:
 
 @_op
 def com_refresh_fields(file_path: str) -> dict:
-    """Update every field in every story (body, each section's headers and
-    footers, notes: TOC page numbers, PAGEREF, SEQ, cross-references) via
-    an invisible Word instance, reporting the field count per story. Use after inserting a TOC or caption list, or after
-    any edit that shifts pages. PAGE and NUMPAGES in headers and footers
-    are recomputed by Word at layout time, so their cached values in the
-    file stay as they were. The file is modified in place and saved by the
-    invisible instance. Requires Word installed.
+    """Update every field in every story (body, headers, footers, notes: TOC
+    page numbers, PAGEREF, SEQ, cross-references) via an invisible Word,
+    reporting counts per story. Use after inserting a TOC or caption
+    list, or after any edit that shifts pages. PAGE and NUMPAGES in headers
+    and footers keep their cached values; Word recomputes them at layout.
+    Saved in place; Word records its own user name as last editor, and
+    last_modified_by_changed {from, to} says when it changed. Requires Word.
     """
     from .com import bridge
 
@@ -5975,19 +6112,21 @@ def com_multi_document(
     action: str,
     files: list[str],
     output_path: str | None = None,
-    author: CompareAuthor = "Compare",
+    author: CompareAuthor = None,
     section_break_between: bool = True,
     timeout: float = 90,
 ) -> dict:
     """Word-native multi-document operations through an invisible instance.
     action=compare diffs two versions of a draft (files=[original,
     revised]): a NEW document where every difference is a tracked change,
-    plus a revision summary; author names the change author (default
-    "Compare"; author="assistant" labels them "AI Assistant via KS4Word");
-    output defaults to <revised>_COMPARE.docx. action=combine merges two
-    reviewers' tracked changes into one unified redline (files=[original,
-    revised]), both sets of revisions keeping their original
-    attributions; output defaults beside the original. action=merge concatenates two or
+    plus a revision summary; author names the change author (default: the
+    user's own name; author="assistant" labels them "AI Assistant via
+    KS4Word"); output defaults to <revised>_COMPARE.docx. action=combine
+    merges two reviewers' tracked changes into one unified redline
+    (files=[original, revised]), both sets of revisions keeping their
+    original attributions; author labels only differences no reviewer had
+    tracked (default: the user's own name); output defaults beside the
+    original. action=merge concatenates two or
     more whole documents in order into ONE new file; each file keeps its own
     page setup, headers, footers and page numbering, and where two files
     define a style of the same name the first file's wins.
@@ -6003,49 +6142,46 @@ def com_multi_document(
 
     if not isinstance(files, list) or not files:
         raise WordMcpError("files takes a non-empty list of .docx paths")
-    if action == "compare":
+    if action in ("compare", "combine"):
         if len(files) != 2:
             raise WordMcpError(
-                "compare takes files=[original, revised] (exactly two)"
+                f"{action} takes files=[original, revised] (exactly two)"
             )
         if section_break_between is not True:
             raise WordMcpError("section_break_between applies to merge only")
+        # One identity: the name every other edit signs with, unless the call
+        # names another (or the reserved "assistant"). An email address never
+        # labels anything.
         note = None
-        asked = _authorship.asks_for_assistant(author)
-        if asked:
-            # author="assistant" labels the changes with the assistant label.
-            author = _authorship.ASSISTANT_LABEL
-        elif _authorship.is_email(author):
-            # An email address never labels the changes: the default name does.
-            author = _authorship.for_file(None)
-            note = _authorship.email_note(author)
-        out = bridge.compare_documents(
-            files[0], files[1], output_path, author=author, timeout=timeout
-        )
-        if isinstance(out, dict):
-            if asked:
-                out["tracked_as"] = author
-                out["author_source"] = _authorship.EXPLICIT_ASSISTANT
-            if note:
-                out["author_note"] = note
-        return out
-    if action == "combine":
-        if len(files) != 2:
-            raise WordMcpError(
-                "combine takes files=[original, revised] (exactly two)"
+        if _authorship.is_email(author):
+            note = _authorship.email_note(_authorship.signer(None)[0])
+        label, _initials, source = _authorship.signer(author)
+        if action == "compare":
+            out = bridge.compare_documents(
+                files[0], files[1], output_path, author=label, timeout=timeout
             )
-        if author != "Compare":
-            raise WordMcpError("author applies to compare only")
-        if section_break_between is not True:
-            raise WordMcpError("section_break_between applies to merge only")
-        return bridge.combine_documents(
-            files[0], files[1], output_path, timeout=timeout
-        )
+        else:
+            out = bridge.combine_documents(
+                files[0], files[1], output_path, author=label, timeout=timeout
+            )
+        if isinstance(out, dict):
+            if action == "compare" or out.pop("author_confirmed", False):
+                out["tracked_as"] = label
+                out["author_source"] = source
+            else:
+                # combine: Word chose the names; never claim one it did not use
+                out["author_note"] = (
+                    f"Word did not confirm {label!r} as the author of the changes no reviewer "
+                    "had tracked; revision_authors lists the names Word used. Tell the user "
+                    "which names the combined file shows.")
+            if note:
+                out["author_note"] = (out.get("author_note", "") + " " + note).strip()
+        return out
     if action == "merge":
         if len(files) < 2:
             raise WordMcpError("merge takes two or more files")
-        if author != "Compare":
-            raise WordMcpError("author applies to compare only")
+        if author is not None:
+            raise WordMcpError("author applies to compare and combine only")
         if output_path is None:
             raise WordMcpError("merge requires output_path")
         return bridge.merge_documents(

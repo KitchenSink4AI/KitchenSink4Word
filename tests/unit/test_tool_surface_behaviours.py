@@ -673,7 +673,7 @@ def test_b7_locked_view_header_names_the_real_file(tmp_path):
 
 def test_wrong_tool_runs_when_the_tool_promises_no_less(h, tmp_path):
     f = _doc(tmp_path / "w.docx")
-    out, err, _ = h.call("word_app", {"op": "com_word_status", "args": {}})
+    out, err, _ = h.call("word_app", {"op": "get_server_info", "args": {}})
     assert not err and out["normalized_from"]["tool"] == "word_app", out
     out, err, _ = h.call("word_structure", {"op": "insert_break", "args": {
         "file_path": f, "type": "page"}})

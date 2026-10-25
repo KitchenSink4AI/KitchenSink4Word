@@ -165,8 +165,15 @@ NO_BUSINESS = "the Business edition is not in this copy of the source tree"
 BUSINESS_ONLY_MODULES = frozenset({"test_chain_verification.py", "test_receipt_compat.py"})
 
 
+#: Test modules about nothing but the Windows COM layer. Off Windows they are
+#: not collected at all, for the same reason as the Business-only modules.
+WINDOWS_ONLY_MODULES = frozenset({"test_no_word_without_opt_in.py"})
+
+
 def pytest_ignore_collect(collection_path, config):
     if not BUSINESS_SOURCES and collection_path.name in BUSINESS_ONLY_MODULES:
+        return True
+    if os.name != "nt" and collection_path.name in WINDOWS_ONLY_MODULES:
         return True
     return None
 
@@ -229,6 +236,13 @@ _CORPUS_ERROR: list[str] = []
 
 def pytest_collection_modifyitems(config, items):
     _deselect_business_only(config, items)
+    # Tests that need Microsoft Word run only when the run opts in (see the
+    # no-real-Word guard at the end of this file).
+    if os.environ.get(_ALLOW_WORD_ENV) != "1":
+        skip_word = pytest.mark.skip(reason=f"needs Microsoft Word: set {_ALLOW_WORD_ENV}=1")
+        for item in items:
+            if item.get_closest_marker("live") or item.get_closest_marker("hidden_word"):
+                item.add_marker(skip_word)
     # Release gates on public copy (README, llms.txt, site) run only when the
     # release ship gate asks for them.
     if os.environ.get("KS4W_RELEASE_GATE") != "1":
@@ -327,3 +341,104 @@ def _office_identity_unchanged():
         where = "HKCU\\" + _OFFICE_IDENTITY_KEY
         pytest.fail(f"this test changed the Office user identity ({', '.join(changed)} under "
                     f"{where}); it has been put back", pytrace=False)
+
+
+# ------------------------------------------------- no real Word unless asked
+#
+# Tests that need Microsoft Word are marked live or hidden_word, but a run
+# that forgets to deselect them (pytest -m "not live" still collects the
+# hidden_word ones) used to start a real Word on the machine running the
+# suite, and a crashed run left that Word behind. So no test starts or
+# attaches to Word unless the run opts in with KS4W_ALLOW_WORD=1: every
+# win32com entry point is guarded for the session, and a call that names Word
+# skips its test with the reason. The server's own COM code goes through the
+# same entry points (it imports win32com.client where it calls it), so it is
+# covered too. A test that installs its own fake replaces the guard for its
+# duration and gets it back afterwards.
+
+_ALLOW_WORD_ENV = "KS4W_ALLOW_WORD"
+
+
+def _names_word(progid) -> bool:
+    return isinstance(progid, str) and progid.strip().lower().startswith("word.")
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _no_real_word_unless_allowed():
+    if os.environ.get(_ALLOW_WORD_ENV) == "1":
+        yield
+        return
+    try:
+        import win32com.client as client
+    except ImportError:  # no pywin32: nothing can start Word anyway
+        yield
+        return
+    patch = pytest.MonkeyPatch()
+    targets = [(client, "Dispatch"), (client, "DispatchEx"), (client, "GetActiveObject")]
+    gencache = getattr(client, "gencache", None)
+    if gencache is not None:
+        targets.append((gencache, "EnsureDispatch"))
+    for owner, name in targets:
+        real = getattr(owner, name, None)
+        if real is None:
+            continue
+
+        def guarded(progid, *args, _real=real, _name=name, **kwargs):
+            if _names_word(progid):
+                pytest.skip(f"would start or attach to Microsoft Word ({_name}); "
+                            f"set {_ALLOW_WORD_ENV}=1 to run the tests that need Word")
+            return _real(progid, *args, **kwargs)
+
+        patch.setattr(owner, name, guarded)
+    yield
+    patch.undo()
+
+
+def _word_skip(report) -> str | None:
+    """Why a skipped test that needs Word did not run, or None for a skip
+    that has nothing to do with Word. A test needs Word when it is marked
+    live or hidden_word, or when the guard above stopped it."""
+    longrepr = getattr(report, "longrepr", "")
+    text = (str(longrepr[2]) if isinstance(longrepr, tuple) and len(longrepr) == 3
+            else str(longrepr))
+    marked = bool({"live", "hidden_word"} & set(getattr(report, "keywords", {}) or {}))
+    if _ALLOW_WORD_ENV in text:
+        return "not allowed to start Word" if marked else "UNMARKED test needs Word"
+    if not marked:
+        return None
+    reason = text.split("Skipped: ", 1)[-1].strip()
+    return reason[:120] or "skipped"
+
+
+def pytest_terminal_summary(terminalreporter, exitstatus, config):
+    """Say loudly when tests that need Word did not run, so a green run is
+    never read as proof of the Word-dependent features (release gate Q:
+    the release needs one run with KS4W_ALLOW_WORD=1 and zero of these).
+    Every skip of a Word test counts, whatever its reason (a missing module,
+    a Trust Center setting), and a test the guard stopped that carries no
+    live or hidden_word mark is named, so it can be marked."""
+    reasons: dict[str, int] = {}
+    unmarked: list[str] = []
+    for r in terminalreporter.stats.get("skipped", []):
+        why = _word_skip(r)
+        if why is None:
+            continue
+        reasons[why] = reasons.get(why, 0) + 1
+        if why.startswith("UNMARKED"):
+            unmarked.append(r.nodeid)
+    total = sum(reasons.values())
+    detail = "; ".join(f"{n} {why}" for why, n in sorted(reasons.items(), key=lambda kv: -kv[1]))
+    if os.environ.get(_ALLOW_WORD_ENV) == "1":
+        terminalreporter.write_line(
+            f"WORD TESTS: ran with {_ALLOW_WORD_ENV}=1; {total} Word test(s) skipped "
+            "(a release run needs 0)" + (f": {detail}" if detail else "") + ".",
+            bold=True, red=bool(total), green=not total)
+    elif total:
+        terminalreporter.write_line(
+            f"WORD TESTS SKIPPED: {total} test(s) that need Microsoft Word did not run "
+            f"({_ALLOW_WORD_ENV} not set). This run does NOT prove the Word-dependent features.",
+            bold=True, yellow=True)
+    for nodeid in unmarked[:20]:
+        terminalreporter.write_line(
+            f"WORD TEST WITHOUT A MARK: {nodeid} (mark it live or hidden_word)",
+            bold=True, red=True)

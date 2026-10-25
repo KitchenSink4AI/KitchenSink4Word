@@ -217,7 +217,11 @@ OP_LINE_SUFFIX: dict[str, str] = {
         "search_and_replace."),
     "search_and_replace": (
         "To add words inside a paragraph, replace the words just before the spot with the same "
-        "words plus the new ones; with track=true only the new words are marked."),
+        "words plus the new ones; with track=true only the new words are marked. Not for "
+        "removing sensitive text: to remove a name or code everywhere before sharing a "
+        "document, use redact_text, which also cleans charts, properties and hidden places "
+        "and confirms the result. If redact_text refuses a replacement, ask the user what to use "
+        "instead of replacing here."),
     # A model also switched the document's Track Changes on, unasked, before
     # one tracked edit.
     "set_track_changes": "One tracked edit needs only track=true on that op.",
@@ -300,7 +304,7 @@ OP_LINES: dict[str, str] = {
         "parse confidence for each entry."),
     "validate": (
         "Run read-only check batteries (checks, default ['core']; also accessibility, notes, "
-        "citations and more) and return one report."),
+        "citation_parity and more) and return one report."),
     "diagnose_document": (
         "Report the saved file's structural health (relationships, fields, notes, styles, "
         "bookmarks): the deeper companion to validate."),

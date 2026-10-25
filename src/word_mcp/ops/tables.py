@@ -146,6 +146,39 @@ def _table_model(tbl: etree._Element) -> tuple[list[etree._Element], list[list[C
     return rows, model
 
 
+def _collapsed_merge_cells(model: list[list[CellSpan]]) -> list[CellSpan]:
+    """Cells that start a vertical merge (vMerge restart) which no cell below
+    continues: a merge of one row. Word draws it as a plain cell."""
+    found = []
+    for r_i, row in enumerate(model):
+        for span in row:
+            if span.vmerge != "restart":
+                continue
+            below = model[r_i + 1] if r_i + 1 < len(model) else []
+            if not any(
+                s.vmerge == "continue"
+                and s.grid_start == span.grid_start
+                and s.grid_end == span.grid_end
+                for s in below
+            ):
+                found.append(span)
+    return found
+
+
+def _drop_collapsed_merges(tbl: etree._Element) -> int:
+    """After rows or columns are deleted, a vertical merge can be left with
+    one row (a restart nothing continues). Remove that vMerge so the cell is
+    a plain cell again. Returns how many were dropped."""
+    _rows, model = _table_model(tbl)
+    dropped = _collapsed_merge_cells(model)
+    for span in dropped:
+        tcpr = span.tc.find(qn("w:tcPr"))
+        vm = tcpr.find(qn("w:vMerge")) if tcpr is not None else None
+        if vm is not None:
+            tcpr.remove(vm)
+    return len(dropped)
+
+
 # ------------------------------------------------------------- cell utilities
 
 
@@ -343,6 +376,7 @@ def delete_columns(pkg: DocxPackage, table_index: int, columns: list[int]) -> di
                 _set_row_zone(tbl, tr, "before", b)
             if a:
                 _set_row_zone(tbl, tr, "after", a)
+    _drop_collapsed_merges(tbl)
     pkg.mark_dirty()
     from .notes import purge_orphans
 
@@ -572,6 +606,8 @@ def delete_rows(pkg: DocxPackage, table_index: int, start: int, end: int | None 
 
     for r_i in range(end, start - 1, -1):
         tbl.remove(rows[r_i])
+    # A merge that had two rows and lost one is a one-row merge now.
+    _drop_collapsed_merges(tbl)
     pkg.mark_dirty()
     from .notes import purge_orphans
 
@@ -1272,10 +1308,14 @@ def sort_table(
     has_header: bool = True,
 ) -> dict:
     """Sort data rows by a column (CELL index). Refused when vertical merges
-    make rows interdependent."""
+    make rows interdependent; a merge of one row (a restart nothing
+    continues) is not a merge and is ignored. With numeric, rows whose cell
+    holds no number stay last in both directions; descending reverses only
+    the rows that have a value."""
     tbl = _find_table(pkg, table_index)
     rows, model = _table_model(tbl)
-    if any(s.vmerge for row in model for s in row):
+    stale = {id(sp) for sp in _collapsed_merge_cells(model)}
+    if any(s.vmerge and id(s) not in stale for row in model for s in row):
         raise UnsupportedStructure(
             "table has vertical merges; sorting would break them"
         )
@@ -1289,35 +1329,33 @@ def sort_table(
             f"column {column} out of range (rows have up to {max_cells} cells)"
         )
 
-    def key(tr):
+    import re as _re
+
+    def value(tr):
+        """The sort value of a row, or None when the row has nothing to sort
+        by (no such cell; for numeric, no number in the cell)."""
         tcs = tr.findall(qn("w:tc"))
         if column >= len(tcs):
-            return (1, "")  # rows lacking the column sort last
+            return None
         text = _cell_text(tcs[column]).strip()
         if numeric:
-            import re as _re
-
             m = _re.search(r"-?\d+(?:[.,]\d+)?", text.replace(",", ""))
-            return (0, float(m.group(0)) if m else float("inf"))
-        return (0, text.lower())
+            return float(m.group(0)) if m else None
+        return text.lower()
 
-    non_numeric = 0
-    if numeric:
-        import re as _re
-
-        for tr in data_rows:
-            tcs = tr.findall(qn("w:tc"))
-            if column < len(tcs):
-                txt = _cell_text(tcs[column]).strip()
-                if not _re.search(r"-?\d", txt):
-                    non_numeric += 1
-    ordered = sorted(data_rows, key=key, reverse=descending)
+    valued, unvalued = [], []
+    for tr in data_rows:
+        (unvalued if value(tr) is None else valued).append(tr)
+    # Rows with a value are sorted (and reversed for descending); rows
+    # without one keep their order and stay last either way.
+    valued = sorted(valued, key=value, reverse=descending)
+    ordered = valued + unvalued
     for tr in ordered:
         tbl.append(tr)  # append moves the element to the end, in order
     pkg.mark_dirty()
     result = {"sorted_by_column": column, "rows": len(ordered)}
-    if non_numeric:
-        result["non_numeric_cells_sorted_last"] = non_numeric
+    if numeric and unvalued:
+        result["non_numeric_cells_sorted_last"] = len(unvalued)
     return result
 
 

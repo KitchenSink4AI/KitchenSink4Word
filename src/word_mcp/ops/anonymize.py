@@ -295,6 +295,160 @@ def _identity_target(pkg: DocxPackage, rec: dict):
     return el
 
 
+# --------------------------------------------------- re-scan of the saved file
+#
+# The op is a reversible review aid: it masks citations and identity fields,
+# and flags the rest. It cannot reach every place a name can sit, so after the
+# save the WHOLE saved file is searched with redact_text's own scanner (one
+# engine, no second matcher) and each place a name is still found is listed.
+# Only the report is added; nothing here changes the file or the op's result
+# beyond the new keys.
+
+#: Rows of remaining_mentions the answer carries; the rest are counted.
+REMAINING_ROWS = 12
+
+
+def _location_class(cls: str, part: str, where: str) -> str:
+    """Where in the document a remaining mention sits, in the user's words."""
+    low = part.lower()
+    if cls == "headers and footers":
+        return "footer" if "footer" in low else "header"
+    if cls == "comments":
+        return "comment"
+    if cls == "footnotes":
+        return "footnote"
+    if cls == "endnotes":
+        return "endnote"
+    if cls.startswith("tracked change") or cls == "tracked deletions":
+        return "tracked change"
+    if cls.startswith("chart") or cls in ("embedded chart workbook", "chartEx charts"):
+        return "chart"
+    if cls == "document properties":
+        return "metadata"
+    if cls == "part names":
+        return "part name"
+    if where.startswith("attribute author on "):
+        return "comment author" if where.endswith("<comment>") else "tracked change author"
+    if where.startswith("attribute initials on "):
+        return "comment initials"
+    return {"body text": "body text"}.get(cls, cls)
+
+
+#: not_examined classes (redaction._not_examined) that can hold an author's
+#: name as text. Images, fonts, thumbnails and macros are left out: a name
+#: in their pixels or code is not something this op ever handled.
+TEXT_HOLDING_UNSEARCHED = frozenset({
+    "imported content (altChunk)",
+    "OLE/embedded objects",
+    "binary entries inside chart workbooks",
+    "other binary parts",
+})
+
+
+def rescan_saved(file_path: str, author_names: list[str]) -> dict:
+    """Search the saved output file for every author name and surname the op
+    anonymized (case-insensitive, whole word) with redact_text's scanner.
+    Never raises: a file that cannot be re-read is reported as not checked.
+    Returns names_remaining (None when not checked) and remaining_mentions,
+    the rows {name, location, count}, biggest first and bounded."""
+    from . import redaction as _rx
+
+    surnames = _surnames(author_names)
+    finds: list[str] = []
+    for text in [*surnames, *(n.strip() for n in author_names if n.strip())]:
+        if text.casefold() not in {f.casefold() for f in finds}:
+            finds.append(text)
+    try:
+        pkg = DocxPackage(file_path)
+        targets = _rx._validate_targets([{"find": f} for f in finds],
+                                        ignore_case=True, whole_word=True)
+        scan = _rx._scan_package(pkg, targets)
+    except Exception:  # noqa: BLE001 (fail closed: say it was not checked)
+        return {"names_remaining": None, "remaining_mentions": [], "checked": False}
+    # Parts that can hold text but that the scanner does not open (embedded
+    # files of other programs, imported content): a name there is not found,
+    # so the answer must not read as "no name remains".
+    try:
+        not_searched = [{"class": d["class"], "parts": d.get("parts", 1)}
+                        for d in _rx._not_examined(pkg, [], scan)
+                        if d["class"] in TEXT_HOLDING_UNSEARCHED]
+    except Exception:  # noqa: BLE001 (unknown: say so)
+        not_searched = [{"class": "parts the re-scan could not list", "parts": 1}]
+    # (class, part, where) -> {name searched: mentions}. A whole-word match
+    # only: a hit inside a longer word is not a mention of the name.
+    groups: dict[tuple, dict[str, int]] = {}
+    unread = 0
+    for (cls, part, where, find, kind, _found), n in scan.entries.items():
+        if kind == "unscanned":
+            unread += n
+        elif kind != "inside_word":
+            g = groups.setdefault((cls, part, where), {})
+            g[find] = g.get(find, 0) + n
+    # A full name holds its surname: one mention, counted once, under the
+    # longer name.
+    for g in groups.values():
+        for full in [f for f in g if " " in f.strip()]:
+            for short in [f for f in g if f is not full and f != full]:
+                if re.search(r"(?<!\w)" + re.escape(short) + r"(?!\w)", full, re.I):
+                    g[short] = max(0, g[short] - g[full])
+    rows: dict[tuple[str, str], int] = {}
+    for (cls, part, where), g in groups.items():
+        loc = _location_class(cls, part, where)
+        for find, n in g.items():
+            if n > 0:
+                rows[(find, loc)] = rows.get((find, loc), 0) + n
+    ordered = sorted(rows.items(), key=lambda kv: (-kv[1], kv[0]))
+    out = {
+        "names_remaining": sum(rows.values()),
+        "remaining_mentions": [{"name": f, "location": loc, "count": n}
+                               for (f, loc), n in ordered[:REMAINING_ROWS]],
+        "checked": True,
+    }
+    if len(ordered) > REMAINING_ROWS:
+        out["remaining_mentions_omitted"] = len(ordered) - REMAINING_ROWS
+    if unread:
+        out["unread_places"] = unread
+    if not_searched:
+        out["not_searched"] = not_searched
+    return out
+
+
+def add_rescan(result: dict, rescan: dict | None) -> dict:
+    """The op's answer with the re-scan's report. ok and every existing key
+    stay as they are; a summary line comes first when a name remains."""
+    rescan = rescan or {"names_remaining": None, "remaining_mentions": [], "checked": False}
+    remaining = rescan["names_remaining"]
+    result["names_remaining"] = remaining
+    result["remaining_mentions"] = rescan["remaining_mentions"]
+    for key in ("remaining_mentions_omitted", "unread_places", "not_searched"):
+        if key in rescan:
+            result[key] = rescan[key]
+    unsearched = []
+    if rescan.get("unread_places"):
+        n = rescan["unread_places"]
+        unsearched.append(f"{n} place{'s' if n != 1 else ''} in the saved file could not be read")
+    if rescan.get("not_searched"):
+        kinds = ", ".join(d["class"] for d in rescan["not_searched"])
+        unsearched.append(f"some parts were not searched ({kinds}; see not_searched)")
+    if remaining is None:
+        line = ("The saved file could not be re-read, so it is not known whether any author "
+                "name remains in it; to remove a name for good, use redact_text.")
+    elif remaining:
+        many = remaining != 1
+        line = (f"Not every mention was replaced: {remaining} mention{'s' if many else ''} of "
+                f"the author names {'remain' if many else 'remains'} in the saved file "
+                "(see remaining_mentions)")
+        line += (f"; also, {' and '.join(unsearched)}" if unsearched else "")
+        line += "; to remove a name for good, use redact_text."
+    elif unsearched:
+        line = ("No author name was found in the parts searched, but "
+                f"{' and '.join(unsearched)}, so a name may remain there; "
+                "to remove a name for good, use redact_text.")
+    else:
+        return result
+    return {"summary": line, **result}
+
+
 # ------------------------------------------------------------------- public
 
 

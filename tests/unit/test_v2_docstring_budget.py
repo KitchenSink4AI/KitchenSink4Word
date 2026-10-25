@@ -50,6 +50,10 @@ MULTIPLEX = {
     # them a per-level format grammar (nine levels, nine numeral styles,
     # a label template) that an agent cannot use unseen.
     "insert_list", "set_list_numbering",
+    # The redaction contract: what ok:true means, the case and whole-word
+    # rules, and what is reported or never examined. An agent that cannot
+    # see it reports a partial redaction as clean.
+    "redact_text",
 }
 
 

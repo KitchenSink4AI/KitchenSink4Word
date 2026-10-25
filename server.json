@@ -3,7 +3,7 @@
   "name": "io.github.KitchenSink4AI/kitchensink4word",
   "title": "KitchenSink4Word",
   "description": "Word (.docx) MCP server: 231 actions in 10 tools, live editing, tracked changes, citations.",
-  "version": "3.0.0",
+  "version": "3.0.1",
   "websiteUrl": "https://community.kitchensink4.ai/word/",
   "repository": {
     "url": "https://github.com/KitchenSink4AI/KitchenSink4Word",
@@ -13,7 +13,7 @@
     {
       "registryType": "pypi",
       "identifier": "kitchensink4word",
-      "version": "3.0.0",
+      "version": "3.0.1",
       "transport": {
         "type": "stdio"
       }

@@ -195,10 +195,10 @@ def test_compare_labels_its_changes_with_the_label(tmp_path, office, monkeypatch
     assert seen["author"] == LABEL
     assert out["tracked_as"] == LABEL and out["author_source"] == "explicit_assistant", out
     plain = srv.com_multi_document("compare", [a, b])
-    assert seen["author"] == "Compare"
-    assert "author_source" not in plain, plain
+    assert seen["author"] == "Dana Reyes"  # the user's own name, as every other edit signs
+    assert plain["tracked_as"] == "Dana Reyes" and plain["author_source"] == "office_username", plain
     named = srv.com_multi_document("compare", [a, b], author="Assistant Manager")
-    assert seen["author"] == "Assistant Manager" and "author_source" not in named, named
+    assert seen["author"] == "Assistant Manager" and named["author_source"] == "explicit", named
 
 
 # ------------------------------------------------------ whatever the launch setting is

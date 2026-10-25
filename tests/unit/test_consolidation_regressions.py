@@ -407,6 +407,7 @@ def _header_texts(path, part):
     return [t.text for t in pkg.root(part).iter(qn("w:t"))]
 
 
+@pytest.mark.hidden_word
 def test_com_refresh_fields_updates_every_section_header(tmp_path):
     """Iterating doc.StoryRanges reaches only the FIRST story of each type,
     so section two's header kept its stale cache. The NextStoryRange walk

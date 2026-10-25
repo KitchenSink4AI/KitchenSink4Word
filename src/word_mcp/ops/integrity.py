@@ -204,18 +204,24 @@ def validate_cross_references(pkg: DocxPackage) -> dict:
 # ------------------------------------------------------------------- captions
 
 
+def _field_codes(p: etree._Element) -> list[str]:
+    """The instruction text of every field in a paragraph: complex fields
+    (w:instrText) and simple ones (w:fldSimple w:instr). Word writes a
+    caption's SEQ number either way, and a bookmark around it does not
+    change that."""
+    return [(it.text or "") for it in p.iter(qn("w:instrText"))] + [
+        (fs.get(qn("w:instr")) or "") for fs in p.iter(qn("w:fldSimple"))
+    ]
+
+
 def _paragraph_has_seq(p: etree._Element) -> bool:
-    return any(
-        (it.text or "").strip().startswith("SEQ")
-        for it in p.iter(qn("w:instrText"))
-    )
+    return any(code.strip().startswith("SEQ") for code in _field_codes(p))
 
 
 def _caption_info(p: etree._Element) -> dict:
     """label / rendered number / numbering convention for a caption
     paragraph (one that carries a SEQ field)."""
-    instrs = [(it.text or "") for it in p.iter(qn("w:instrText"))]
-    joined = " ".join(instrs)
+    joined = " ".join(_field_codes(p))
     label_m = _SEQ_LABEL_RE.search(joined)
     label = label_m.group(1) if label_m else None
     text = paragraph_text(p)

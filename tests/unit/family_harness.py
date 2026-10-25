@@ -70,11 +70,14 @@ def start(settings=None) -> Harness:
 
 # ------------------------------------------------------------------ stdio
 
-#: The test launcher. When KS4W_TEST_ROT_ROOT is set (the op sweep), the
+#: The test launcher. It installs the no-Word guard first (no_word_guard.py:
+#: the server cannot start or attach to Word unless the run sets
+#: KS4W_ALLOW_WORD=1). When KS4W_TEST_ROT_ROOT is set (the op sweep), the
 #: hidden-Word guard is installed INSIDE the server process before it starts,
 #: so its live_ and com_word_status calls can only ever see documents under
 #: that folder, never a user's Word.
 LAUNCH = ("import os, sys; sys.path[:0] = {paths!r}; "
+          "__import__('no_word_guard').install(); "
           "root = os.environ.get('KS4W_TEST_ROT_ROOT'); "
           "g = __import__('hidden_word').guard(root) if root else None; "
           "g.__enter__() if g else None; "
@@ -91,7 +94,8 @@ def _env(extra: dict | None) -> dict:
     # every server the harness starts; every other KS4W_ setting is the caller's.
     env = {k: v for k, v in os.environ.items()
            if not k.startswith("KS4W_")
-           or k in ("KS4W_UPDATE_CHECK", "KS4W_SAVE_JOURNAL_DIR", "KS4W_UPDATE_CACHE_DIR")}
+           or k in ("KS4W_UPDATE_CHECK", "KS4W_SAVE_JOURNAL_DIR", "KS4W_UPDATE_CACHE_DIR",
+                    "KS4W_ALLOW_WORD")}
     env["KS4W_UPDATE_CHECK"] = "off"
     env["PYTHONPATH"] = os.pathsep.join([str(ROOT / "src"), *PKG_SRC])
     env.update(extra or {})

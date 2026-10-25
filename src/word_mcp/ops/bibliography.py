@@ -492,7 +492,10 @@ def insert_citation(
     etree.SubElement(r5, qn("w:fldChar")).set(qn("w:fldCharType"), "end")
 
     space = _runmap.leading_space_run(p, end, covered[-1])
+    after = _runmap.trailing_space_run(p, end, covered[-1])
     covered[-1].addnext(sdt)
+    if after is not None:
+        sdt.addnext(after)  # "(Fenwick, 2024) said", not "(Fenwick, 2024)said"
     if space is not None:
         covered[-1].addnext(space)  # "volunteers (Fenwick, 2024)", not "volunteers(..."
     pkg.mark_dirty()

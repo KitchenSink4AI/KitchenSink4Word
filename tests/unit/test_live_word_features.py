@@ -189,7 +189,7 @@ def test_word_count_sections_from_outlinelvl_headings(tmp_path):
     )
     _add_style(path, "NsuHead", outline_val=0)
     _apply_para_style(path, 0, "NsuHead")
-    wc = srv.word_count(path, live="off")
+    wc = srv.word_count(path, by_section=True, live="off")
     assert len(wc["sections"]) == 1
     sec = wc["sections"][0]
     assert sec["heading"] == "Template Chapter" and sec["level"] == 1
@@ -248,7 +248,7 @@ def ws_l_doc(tmp_path_factory):
         "path": str(path),
         "comments": srv.get_comments(str(path), live="off"),
         "outline": srv.get_outline(str(path), live="off"),
-        "word_count": srv.word_count(str(path), live="off"),
+        "word_count": srv.word_count(str(path), by_section=True, live="off"),
         "text": srv.get_text(str(path), live="off"),
     }
 
@@ -276,7 +276,7 @@ def test_l1_l2_live_word_count_matches_words_own_number(ws_l_doc):
         }
 
     read = live.run_live(path, "wc oracle", check)
-    wc = srv.word_count(path)          # auto → live (was a refusal)
+    wc = srv.word_count(path, by_section=True)          # auto → live (was a refusal)
     assert wc["live"] is True
     assert wc["totals"]["words"] == read["stats"]
     # this doc has punctuation, so the old Words.Count number IS inflated;

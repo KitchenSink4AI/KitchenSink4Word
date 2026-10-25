@@ -239,9 +239,8 @@ def test_over_stdio_the_launch_setting_signs_and_the_default_is_the_users_name(t
 
 def test_no_op_defaults_to_a_named_assistant_any_more():
     """The old file-mode default was a fixed assistant name; every signing op
-    now takes None and resolves the default when it writes. The one named
-    default left is compare's change label, which signs differences between
-    two files, not edits."""
+    now takes None and resolves the default when it writes. Compare and
+    combine take None too: they sign with the same resolved name."""
     from word_mcp.com import live_ops
     from word_mcp.ops import comments, stylefind, tables, text
 
@@ -253,7 +252,7 @@ def test_no_op_defaults_to_a_named_assistant_any_more():
             p = inspect.signature(fn).parameters.get("author")
             if p is not None and p.default not in (inspect.Parameter.empty, None):
                 named.append((name, p.default))
-    assert named == [("com_multi_document", "Compare")], named
+    assert named == [], named
 
 
 # ------------------------------------------------- an email address as the call's author
@@ -339,7 +338,7 @@ def test_retrack_a_picture_swap_and_the_author_property_never_take_an_email(tmp_
 
 def test_compare_never_labels_its_changes_with_an_email(tmp_path, office_user, monkeypatch):
     """Compare's revisions take the default name instead of an email address;
-    with no author named they keep compare's own label."""
+    with no author named they take the same default name."""
     from word_mcp.com import bridge
 
     seen = {}
@@ -355,7 +354,7 @@ def test_compare_never_labels_its_changes_with_an_email(tmp_path, office_user, m
     # and the answer says, in one sentence, who signed instead
     assert out["author_note"] == authorship.email_note("Jane Q. Reviewer")
     plain = srv.com_multi_document("compare", [a, b])
-    assert seen["author"] == "Compare" and "author_note" not in plain
+    assert seen["author"] == "Jane Q. Reviewer" and "author_note" not in plain
 
 
 def test_the_live_route_never_asks_for_an_email_address():

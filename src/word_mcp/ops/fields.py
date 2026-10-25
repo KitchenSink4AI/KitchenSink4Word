@@ -133,8 +133,12 @@ def add_cross_reference(
     covered = _runmap.split_for_range(p, end - 1, end)
     ref = covered[-1]
     space = _runmap.leading_space_run(p, end, ref)
-    for el in reversed(_field_run(instr, placeholder="#")):
+    after = _runmap.trailing_space_run(p, end, ref)
+    els = _field_run(instr, placeholder="#")
+    for el in reversed(els):
         ref.addnext(el)
+    if after is not None:
+        els[-1].addnext(after)  # "Table 2 the table", not "Table 2the table"
     if space is not None:
         ref.addnext(space)  # "adjustments # through", not "adjustments#"
     pkg.mark_dirty()
@@ -604,8 +608,15 @@ def insert_field(
     p, _, end = _find_anchor_span(pkg, after_anchor, occurrence)
     covered = _runmap.split_for_range(p, end - 1, end)
     ref = covered[-1]
-    for el in reversed(_field_run(code, placeholder=placeholder)):
+    space = _runmap.leading_space_run(p, end, ref)
+    after = _runmap.trailing_space_run(p, end, ref)
+    els = _field_run(code, placeholder=placeholder)
+    for el in reversed(els):
         ref.addnext(el)
+    if after is not None:
+        els[-1].addnext(after)
+    if space is not None:
+        ref.addnext(space)
     pkg.mark_dirty()
     return {"field_inserted": code, "after": after_anchor}
 

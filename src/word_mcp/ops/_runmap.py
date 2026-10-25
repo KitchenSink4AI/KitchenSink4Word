@@ -248,6 +248,29 @@ def leading_space_run(p: etree._Element, end: int, after_run: etree._Element):
     return r
 
 
+def trailing_space_run(p: etree._Element, end: int, after_run: etree._Element):
+    """A run holding one space, formatted like after_run, when the text that
+    follows position `end` of the paragraph starts with a letter or digit
+    (an inserted field or citation used to fuse onto the next word:
+    "Table 2the table"); else None. Punctuation, a space or the end of the
+    paragraph need none."""
+    import copy as _copy
+
+    text, _ = build_map(p)
+    if end < 0 or end >= len(text):
+        return None
+    if not text[end].isalnum():
+        return None
+    r = etree.Element(qn("w:r"))
+    rpr = after_run.find(qn("w:rPr")) if after_run is not None else None
+    if rpr is not None:
+        r.append(_copy.deepcopy(rpr))
+    t = etree.SubElement(r, qn("w:t"))
+    t.text = " "
+    t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+    return r
+
+
 def split_for_range(
     p: etree._Element, start: int, end: int
 ) -> list[etree._Element]:

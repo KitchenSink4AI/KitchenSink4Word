@@ -907,6 +907,10 @@ def _word():
             )
         app.Visible = False
         app.DisplayAlerts = _WD_ALERTS_NONE
+        # Word signs with its own user name (Application.UserName, or the
+        # signed-in account's). It is never set here: that setting is the
+        # SHARED Office identity in the user's registry, and a server ended
+        # mid-call could not put it back.
         yield app
     finally:
         # Take the PID record BEFORE anything can fail. It is evidence for
@@ -1884,9 +1888,38 @@ def refresh_fields(path: str, *, timeout: float = COM_DEFAULT_TIMEOUT_S) -> dict
                 "set_document_protection protection='none'), refresh, then re-protect"
             )
         _work_copy(p, staged)
+        was = _last_modified_by(p)
         result = _refresh_fields_in_word(p, staged, timeout=timeout)
     result["saved"] = str(p)
+    _report_last_modified_by(result, was, _last_modified_by(p))
     return _warned(result)
+
+
+def _last_modified_by(path) -> str | None:
+    """The name docProps/core.xml records as the last person to save the
+    file, or None (no name, or a file that is not a plain package)."""
+    import re
+    import zipfile
+
+    try:
+        with zipfile.ZipFile(path) as z:
+            xml = z.read("docProps/core.xml").decode("utf-8", "replace")
+    except Exception:  # noqa: BLE001 - unreadable: nothing to report
+        return None
+    m = re.search(r"<cp:lastModifiedBy>(.*?)</cp:lastModifiedBy>", xml, re.S)
+    if not m:
+        return None
+    from xml.sax.saxutils import unescape
+
+    return unescape(m.group(1)).strip() or None
+
+
+def _report_last_modified_by(result: dict, was: str | None, now: str | None) -> None:
+    """Say so when a save through Word changed who the file records as its
+    last editor (docProps lastModifiedBy): Word writes its own user name
+    there, and combine reads that name for unmarked changes."""
+    if was != now:
+        result["last_modified_by_changed"] = {"from": was, "to": now}
 
 
 _mark_bridge_entry(refresh_fields, "com_refresh_fields", COM_DEFAULT_TIMEOUT_S)
@@ -1999,7 +2032,7 @@ def compare_documents(
     revised_path: str,
     output_path: str | None = None,
     *,
-    author: str = "Compare",
+    author: str | None = None,
     timeout: float = COM_DEFAULT_TIMEOUT_S,
 ) -> dict:
     """Word-native compare: produces a NEW document where every difference
@@ -2007,6 +2040,10 @@ def compare_documents(
     modified. Perfect for diffing two DTG versions of a draft. An existing
     output is backed up first and keeps its ACL, creation time and Mark of
     the Web (see _writing)."""
+    if not author:
+        from ..core import authorship as _authorship
+
+        author = _authorship.for_file(None)  # the name every other edit signs with
     original_path = check_path(original_path, "compare original")
     revised_path = check_path(revised_path, "compare revised")
     if output_path:
@@ -2591,13 +2628,26 @@ def combine_documents(
     revised_path: str,
     output_path: str | None = None,
     *,
+    author: str | None = None,
     timeout: float = COM_DEFAULT_TIMEOUT_S,
 ) -> dict:
     """Combine two documents' TRACKED CHANGES into one (Word's Combine, for
     merging two reviewers' edits of the same draft; both authors' revisions
     survive as separate attributions). Distinct from compare, which diffs
-    content. An existing output is backed up first and keeps its ACL,
-    creation time and Mark of the Web (see _writing)."""
+    content. `author` labels the differences no reviewer had tracked
+    (default: the name every other edit signs with), never a revision that
+    already has an author. Word ignores its RevisedAuthor argument and signs
+    those differences with the name the revised copy records as its last
+    editor (docProps lastModifiedBy), so Word combines a private copy of the
+    revised file that records `author` there (_as_last_editor). The answer
+    says whether the output's revision authors prove it (author_confirmed:
+    every author is one the inputs' tracked changes already had, or
+    `author`) and lists them. An existing output is backed up first and
+    keeps its ACL, creation time and Mark of the Web (see _writing)."""
+    if not author:
+        from ..core import authorship as _authorship
+
+        author = _authorship.for_file(None)
     original_path = check_path(original_path, "combine original")
     revised_path = check_path(revised_path, "combine revised")
     if output_path:
@@ -2613,20 +2663,80 @@ def combine_documents(
         if output_path
         else rev.with_name(f"{rev.stem}_COMBINED{rev.suffix}")
     )
+    try:
+        known = _revision_authors(orig) | _revision_authors(rev)
+    except Exception:  # noqa: BLE001 - an input this reader cannot parse: no proof
+        known = None
     with _writing(out) as staged:
-        _combine_in_word(orig, rev, staged, out, timeout=timeout)
+        rev_copy = staged.with_name(f"{staged.stem}.revised{rev.suffix}")
+        try:
+            _work_copy(rev, rev_copy)
+            try:
+                relabelled = _as_last_editor(rev_copy, author)
+            except Exception:  # noqa: BLE001 - Word combines the user's file as it is
+                relabelled = False
+            _combine_in_word(orig, rev_copy if relabelled else rev, staged, out, author,
+                             timeout=timeout)
+        finally:
+            with contextlib.suppress(OSError):
+                rev_copy.unlink()
     from ..core.package import DocxPackage
     from ..ops.read import revision_summary
 
     summary = revision_summary(DocxPackage(out))
-    return _warned({"combined": str(out), "revisions": summary})
+    authors = sorted(_revision_authors(out))
+    confirmed = bool(relabelled and known is not None and set(authors) <= known | {author})
+    return _warned({"combined": str(out), "revisions": summary,
+                    "revision_authors": authors, "author_confirmed": confirmed})
+
+
+def _revision_authors(path) -> set[str]:
+    """Every w:author on a revision element of a .docx (body and stories)."""
+    from ..core.package import DocxPackage, qn
+    from ..ops.stories import story_parts
+
+    pkg = DocxPackage(path)
+    out: set[str] = set()
+    for part in dict.fromkeys(["word/document.xml", *story_parts(pkg)]):
+        if not pkg.has_part(part):
+            continue
+        root = pkg.root(part)
+        for tag in _REVISION_TAGS:
+            for el in root.iter(qn(f"w:{tag}")):
+                if el.get(qn("w:author")) is not None:
+                    out.add(el.get(qn("w:author")))
+    return out
+
+
+def _as_last_editor(path, author: str) -> bool:
+    """Record `author` as the last editor (docProps lastModifiedBy) of the
+    private copy at `path`, which Word then combines: Word signs the
+    differences no reviewer tracked with that name. False, with the copy
+    left as it was, when the copy has no core properties part to hold it."""
+    from ..core.package import DocxPackage
+
+    pkg = DocxPackage(path)
+    part = "docProps/core.xml"
+    if not pkg.has_part(part):
+        return False
+    root = pkg.root(part)
+    cp = "http://schemas.openxmlformats.org/package/2006/metadata/core-properties"
+    el = root.find(f"{{{cp}}}lastModifiedBy")
+    if el is None:
+        from lxml import etree
+
+        el = etree.SubElement(root, f"{{{cp}}}lastModifiedBy")
+    el.text = author
+    pkg.mark_dirty(part)
+    pkg.save(do_backup=False)
+    return True
 
 
 _mark_bridge_entry(combine_documents, "com_multi_document", COM_DEFAULT_TIMEOUT_S)
 
 
 @_bounded_op("com_multi_document", default=COM_DEFAULT_TIMEOUT_S)
-def _combine_in_word(orig: Path, rev: Path, staged: Path, out: Path) -> dict:
+def _combine_in_word(orig: Path, rev: Path, staged: Path, out: Path, author: str) -> dict:
     _refuse_unopenable(orig, rev)  # again, under the COM lock, right before Word starts
     with _word() as app:
         doc_a = _open(app, orig, read_only=True)
@@ -2637,6 +2747,9 @@ def _combine_in_word(orig: Path, rev: Path, staged: Path, out: Path) -> dict:
                 OriginalDocument=doc_a,
                 RevisedDocument=doc_b,
                 Destination=2,  # wdCompareDestinationNew
+                # Word ignores this and signs the untracked differences with
+                # the revised copy's last editor (_as_last_editor sets it)
+                RevisedAuthor=author,
             )
             _deadline.commit_or_raise("the combination")  # before Word saves
             _save_as_word(result, staged)

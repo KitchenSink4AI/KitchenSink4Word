@@ -50,7 +50,7 @@ Installing the package by itself does not connect it to an AI app; add it as a l
 - Check formatting, accessibility and document structure before you hand a file over.
 - Compare two versions of a document, redact selected text, and import or export PDF through Word.
 
-In total the server offers 115 operations in 10 tools, 231 counting each action an operation can take (for example each kind of note or table change). The whole tool list costs about 9.1k tokens of your AI's working memory at startup. Figures come from `scripts/measure_surface.py` and `scripts/count_operations.py`.
+In total the server offers 115 operations in 10 tools, 231 counting each action an operation can take (for example each kind of note or table change). The whole tool list costs about 9.2k tokens of your AI's working memory at startup. Figures come from `scripts/measure_surface.py` and `scripts/count_operations.py`.
 
 ## Highlights
 
@@ -68,8 +68,8 @@ The server lists ten tools, all from the first message, with nothing to switch o
 
 | Tool | Operations | Approx. tokens | What it covers |
 |---|---:|---:|---|
-| `word_read` | 24 | 1,368 | Read text, an anchored document view, the outline and tables; find text; list elements; read styles, comments, tracked changes, headers and footers, properties and protection; validate and diagnose; word counts and structured diff; citation checks; `get_workflows`, `get_server_info` and Word status |
-| `word_edit` | 9 | 1,031 | Insert, change and delete paragraphs, find and replace across split runs, batch edits with `apply_edits`, breaks, anchors and verified redaction |
+| `word_read` | 24 | 1,400 | Read text, an anchored document view, the outline and tables; find text; list elements; read styles, comments, tracked changes, headers and footers, properties and protection; validate and diagnose; word counts and structured diff; citation checks; `get_workflows`, `get_server_info` and Word status |
+| `word_edit` | 9 | 1,103 | Insert, change and delete paragraphs, find and replace across split runs, batch edits with `apply_edits`, breaks, anchors and verified redaction |
 | `word_format` | 6 | 620 | Styles, character and paragraph formatting, heading levels and publication formats |
 | `word_structure` | 15 | 1,025 | Headers and footers, sections, page numbers, lists and numbering, tables (create, edit, restructure, sort, import), chapter headers and moving sections |
 | `word_media` | 12 | 906 | Images, charts, equations, text boxes, hyperlinks, fields, content controls and form fields |
@@ -78,7 +78,7 @@ The server lists ten tools, all from the first message, with nothing to switch o
 | `word_document` | 15 | 1,030 | New and copied documents, backups, properties and embedded fonts, inserting and splitting documents, templates and mail merge, front matter, protection, watermarks, accessibility fixes, table export |
 | `word_app` | 14 | 1,070 | Drives a local Word: save a document open in Word, edit it live, toggle track changes, refresh fields, PDF import and export, compare and combine, proofing, readability, open-clean validation. Needs Windows with Word. Also updates the server when you ask (`update_now`) and turns update notices on or off (`update_notices`) |
 | `word_help` | 0 | 213 | The arguments and a worked example for any operation, and an explanation of the `location` object |
-| **All ten** | **115** | **9,082** | Loaded once at the start; nothing to switch on later |
+| **All ten** | **115** | **9,186** | Loaded once at the start; nothing to switch on later |
 
 For a recipe, ask your AI to call `get_workflows`. It lists 13 tasks, each with the right tool and operation for every step. Clients that load tool schemas on first use, such as Claude Code, pay close to nothing until a tool is called. The server's own instructions add about 500 tokens to the figures above.
 
@@ -98,6 +98,7 @@ Administrators who want a narrower server can set `KS4W_READ_ONLY=1`, which list
 - **Snapshots before destructive operations.** `redact_text`, `resolve_revisions`, `prepare_for_submission`, `anonymize_for_review` and `set_document_protection` keep a labeled snapshot of the file as it was, and `manage_backups` restores it by label.
 - **Refusals instead of guesses.** Ambiguous targets are refused with every candidate listed, an unknown style, key or cell address is refused by name, and a call that would delete a header's pictures or tables is refused unless you say so. Each refusal is structured (`{ok: false, error: {code, message, hint}}`) and names the next call to make.
 - **Word stays yours.** An encrypted file is refused before the server's hidden Word starts, so no password dialog lands on your desktop. The server ends a Word process only if it started that process itself and can prove it, never by program name, and a call that runs past its time limit answers `TIMEOUT` and, for a file edit, saves nothing.
+- **Redaction and anonymization are not guaranteed.** `redact_text` removes the text you name from every place it can safely reach, then re-reads the saved file and reports anything left. `anonymize_for_review` masks self-citations and author metadata and flags the rest for you. Neither can see text inside pictures or scans, and neither can know a name you did not give it, such as initials or a nickname. Check anything sensitive yourself before you share or submit it. For legal or regulated redaction, redact the final PDF with a dedicated tool.
 
 ## Privacy
 
@@ -189,7 +190,7 @@ Every 1.x tool name changed in 2.0, when 189 tools were consolidated into 110 th
 
 ## Testing
 
-The suite has 4,384 tests. 96 of them drive a real Word window, and 133 start a private hidden Word of their own; they run only on Windows with Word installed. Tests that need sample documents generate structurally equivalent synthetic files with `tests/make_corpus.py`, so the rest of the suite runs on any machine and on every pull request. `tests/word_validator.py` opens each output in an invisible Word and fails on any repair prompt.
+The suite has 4,525 tests. 96 of them drive a real Word window, and 135 start a private hidden Word of their own; they run only on Windows with Word installed. Tests that need sample documents generate structurally equivalent synthetic files with `tests/make_corpus.py`, so the rest of the suite runs on any machine and on every pull request. `tests/word_validator.py` opens each output in an invisible Word and fails on any repair prompt.
 
 To run the suite without Word:
 
@@ -208,6 +209,10 @@ The Business edition pairs these tools with a Windows installer, a signed update
 ## Contributing
 
 Bug reports, fixes, tests and documentation are welcome. See [CONTRIBUTING.md](https://github.com/KitchenSink4AI/KitchenSink4Word/blob/main/CONTRIBUTING.md); first-time contributors agree to the [Contributor License Agreement](https://github.com/KitchenSink4AI/KitchenSink4Word/blob/main/CLA.md).
+
+## Review AI-assisted work
+
+AI assistants make mistakes, and so does software. Have a person review any document an AI has edited before you rely on it, share it or submit it, and keep the backups until you have. KitchenSink4Word is provided under the AGPL-3.0 without any warranty, and, to the extent the law allows, its authors and KitchenSink4AI are not liable for the results of using it; sections 15 and 16 of the [license](LICENSE) govern.
 
 ## License
 

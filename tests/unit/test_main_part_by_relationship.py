@@ -383,8 +383,9 @@ def test_redaction_reports_text_left_in_a_part_nothing_relates(conventional, tmp
     doc = relocate(conventional, tmp_path / "stale_redact.docx",
                    {"word/document.xml": "word/document2.xml"}, extra={"word/document.xml": STALE})
     out = srv.redact_text(str(doc), [{"find": "Stale draft"}])
-    assert out["verified_clean"] is False, out
-    assert {r["part"] for r in out["residual"]} == {"word/document.xml"}, out["residual"]
+    assert out["ok"] is False and out["error"]["code"] == "REDACTION_INCOMPLETE", out
+    residual = out["error"]["details"]["residual"]
+    assert {r["part"] for r in residual} == {"word/document.xml"}, residual
 
 
 def test_a_first_page_header_copied_with_its_picture_links_relatively(doc):

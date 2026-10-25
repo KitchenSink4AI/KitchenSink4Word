@@ -33,7 +33,7 @@ def doc(tmp_path) -> str:
 @pytest.fixture
 def no_word(monkeypatch):
     @contextlib.contextmanager
-    def guard():
+    def guard(*_a, **_k):
         raise AssertionError("a hidden Word was about to start")
         yield  # pragma: no cover
     monkeypatch.setattr(bridge, "_word", guard)
